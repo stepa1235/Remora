@@ -56,6 +56,21 @@ export component App inherits Window {
     callback start(bool,string);
     callback stop();
     callback confirm();
+    in-out property <bool> grant;
+    in property <bool> interactive;
+    callback point(float, float);
+    callback button(int, bool);
+    callback wheel(int);
+    callback keyboard(string, bool);
+    callback release-input();
+    function key-name(k:string) -> string {
+        return k == Key.Return ? "Enter" : k == Key.Backspace ? "Backspace" :
+            k == Key.Tab ? "Tab" : k == Key.Escape ? "Escape" :
+            k == Key.LeftArrow ? "Left" : k == Key.RightArrow ? "Right" :
+            k == Key.UpArrow ? "Up" : k == Key.DownArrow ? "Down" :
+            k == Key.Delete ? "Delete" : k == Key.Shift ? "Shift" :
+            k == Key.Control ? "Control" : k == Key.Alt ? "Alt" : k;
+    }
     callback save();
     callback toggle-startup(bool);
     callback exit-app();
@@ -87,7 +102,7 @@ export component App inherits Window {
                 padding: 34px;
                 spacing: 15px;
                 Heading { text: ru ? "Прямое соединение" : "Direct connection"; }
-                Body { text: ru ? "Просмотр по IPv4 • TCP 48952" : "View only via IPv4 • TCP 48952"; }
+                Body { text: ru ? "Подключение по IPv4 • TCP 48952" : "Direct IPv4 • TCP 48952"; }
                 HorizontalLayout {
                     height: 44px;
                     spacing: 8px;
@@ -120,7 +135,7 @@ export component App inherits Window {
                 Body { text: has-tray ? (ru ? "При закрытии окно сворачивается в трей." : "Closing the window minimizes to tray.") : (ru ? "Трей недоступен. Закрытие завершит приложение." : "Tray unavailable. Closing quits the app."); }
                 if failed : Body { color: #ff9988; text: ru ? "Не удалось сохранить настройки" : "Could not save preferences"; }
                 Rectangle { vertical-stretch: 1; }
-                Body { text: "Remora  0.2.0"; }
+                Body { text: "Remora  0.3.0"; }
             }
         }
     }
@@ -131,7 +146,46 @@ export component App inherits Window {
         Heading { text: stage == 1 ? (host ? (ru ? "Ожидание запроса • TCP 48952" : "Listening • TCP 48952") : (ru ? "Подключение…" : "Connecting…")) : stage == 2 ? (ru ? "Сверьте код по голосовой связи" : "Compare the code over a voice call") : stage == 3 ? (ru ? "Ждём подтверждения" : "Waiting for approval") : host ? (ru ? "● Идёт показ всех экранов" : "● Sharing all screens") : (ru ? "Просмотр экрана" : "Viewing screen"); }
         if stage > 1 : Heading { text: root.peer; color: #bd9fff; }
         if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит все мониторы и курсор. Если код отличается, отклоните запрос." : "Your peer will see all displays and the cursor. Reject mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
-        if stage == 4 && !host : Image { source: root.frame; image-fit: contain; min-height: 100px; min-width: 100px; vertical-stretch: 1; }
+        if stage == 2 && host : CheckBox {
+            text: ru ? "Разрешить мышь и клавиатуру на этот сеанс" : "Allow mouse and keyboard for this session";
+            checked <=> root.grant;
+        }
+        if stage == 4 : Body {
+            color: interactive ? #ffb47a : #b6b6c4;
+            text: interactive ? (host ? (ru ? "● Собеседник управляет компьютером" : "● Peer has control") :
+                (ru ? "Щёлкните по изображению для ввода" : "Click the image to send input")) :
+                (ru ? "Только просмотр" : "View only");
+        }
+        if stage == 4 && !host : screen := Rectangle {
+            min-height: 100px; min-width: 100px; vertical-stretch: 1;
+            background: #07070b;
+            property <float> ratio: root.frame.width / max(1,root.frame.height);
+            Image { source: root.frame; image-fit: contain; }
+            if interactive && root.frame.width > 0 : keys := FocusScope {
+                width: min(screen.width, screen.height * screen.ratio);
+                height: min(screen.height, screen.width / screen.ratio);
+                x: (screen.width - self.width) / 2;
+                y: (screen.height - self.height) / 2;
+                changed has-focus => { if (!self.has-focus) { root.release-input(); } }
+                key-pressed(ev) => { root.keyboard(root.key-name(ev.text),true); return accept; }
+                key-released(ev) => { root.keyboard(root.key-name(ev.text),false); return accept; }
+                TouchArea {
+                    moved => { if (keys.has-focus) { root.point(self.mouse-x/self.width,self.mouse-y/self.height); } }
+                    pointer-event(ev) => {
+                        if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up) {
+                            keys.focus();
+                            root.point(self.mouse-x/self.width,self.mouse-y/self.height);
+                            root.button(ev.button == PointerEventButton.left ? 1 : ev.button == PointerEventButton.right ? 2 : ev.button == PointerEventButton.middle ? 3 : 0, ev.kind == PointerEventKind.down);
+                        }
+                        if (ev.kind == PointerEventKind.cancel) { root.release-input(); }
+                    }
+                    scroll-event(ev) => {
+                        if (keys.has-focus && ev.delta-y != 0px) { root.wheel(ev.delta-y > 0px ? -1 : 1); }
+                        return accept;
+                    }
+                }
+            }
+        }
         if stage != 4 || host : Rectangle { vertical-stretch: 1; }
         HorizontalLayout {
             spacing: 12px;

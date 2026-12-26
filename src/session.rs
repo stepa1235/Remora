@@ -1,4 +1,9 @@
-use crate::{App, capture, wire};
+use crate::{
+    App, capture,
+    events::{self, Event, Queue},
+    input::Controller,
+    wire,
+};
 use slint::{ComponentHandle, Weak};
 use std::{
     io,
@@ -13,6 +18,8 @@ const PORT: u16 = 48952;
 struct Control {
     socket: Option<TcpStream>,
     approved: bool,
+    grant: bool,
+    events: Queue,
     stopped: bool,
 }
 impl Control {
@@ -86,12 +93,34 @@ fn run(ui: &Weak<App>, c: &Shared, address: &str, host: bool) -> io::Result<()> 
     check(c)?;
     let socket = c.lock().unwrap().socket.as_ref().unwrap().try_clone()?;
     socket.set_read_timeout(Some(Duration::from_secs(65)))?;
-    wire.send(b"confirmed")?;
-    if wire.recv()? != b"confirmed" {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
+    let mut controller = None;
+    let interactive = if host {
+        if wire.recv()? != b"confirmed" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        check(c)?;
+        let grant = c.lock().unwrap().grant;
+        if grant && !cfg!(feature = "smoke") {
+            controller = Controller::new()
+                .map_err(|e| eprintln!("Input unavailable: {e}"))
+                .ok();
+        }
+        let allowed = grant && (controller.is_some() || cfg!(feature = "smoke"));
+        wire.send(if allowed { b"control" } else { b"confirmed" })?;
+        allowed
+    } else {
+        wire.send(b"confirmed")?;
+        match wire.recv()?.as_slice() {
+            b"confirmed" => false,
+            b"control" => true,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+    };
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let _ = ui.upgrade_in_event_loop(|app| app.set_stage(4));
+    let _ = ui.upgrade_in_event_loop(move |app| {
+        app.set_interactive(interactive);
+        app.set_stage(4);
+    });
     loop {
         check(c)?;
         if host {
@@ -110,7 +139,17 @@ fn run(ui: &Weak<App>, c: &Shared, address: &str, host: bool) -> io::Result<()> 
             };
             check(c)?;
             wire.send(&frame)?;
-            if wire.recv()? != b"next" {
+            let reply = wire.recv()?;
+            if interactive {
+                for event in events::parse(&reply)? {
+                    check(c)?;
+                    if let Some(device) = controller.as_mut() {
+                        device.apply(&event)?;
+                    }
+                    #[cfg(feature = "smoke")]
+                    crate::smoke::observe(event);
+                }
+            } else if reply != b"next" {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             thread::sleep(Duration::from_millis(80));
@@ -128,7 +167,12 @@ fn run(ui: &Weak<App>, c: &Shared, address: &str, host: bool) -> io::Result<()> 
             });
             rx.recv_timeout(Duration::from_secs(5))
                 .map_err(|_| io::ErrorKind::TimedOut)?;
-            wire.send(b"next")?;
+            if interactive {
+                let batch = c.lock().unwrap().events.take();
+                wire.send(&batch)?;
+            } else {
+                wire.send(b"next")?;
+            }
         }
     }
 }
@@ -145,6 +189,8 @@ pub fn install(ui: &App) {
         let c = Shared::default();
         *start.lock().unwrap() = c.clone();
         app.set_host(host);
+        app.set_grant(false);
+        app.set_interactive(false);
         app.set_message("".into());
         app.set_stage(1);
         let ui = weak.clone();
@@ -153,6 +199,8 @@ pub fn install(ui: &App) {
             let stopped = c.lock().unwrap().stopped;
             c.lock().unwrap().stop();
             let _ = ui.upgrade_in_event_loop(move |app| {
+                app.set_interactive(false);
+                app.set_grant(false);
                 app.set_stage(0);
                 app.set_frame(Default::default());
                 app.set_peer("".into());
@@ -173,7 +221,38 @@ pub fn install(ui: &App) {
         });
     });
     let approval = current.clone();
-    ui.on_confirm(move || approval.lock().unwrap().lock().unwrap().approved = true);
+    let weak = ui.as_weak();
+    ui.on_confirm(move || {
+        if let Some(app) = weak.upgrade() {
+            let slot = approval.lock().unwrap();
+            let mut session = slot.lock().unwrap();
+            session.grant = app.get_host() && app.get_grant();
+            session.approved = true;
+        }
+    });
+    let target = current.clone();
+    let weak = ui.as_weak();
+    let queue = std::rc::Rc::new(move |event: Event| {
+        if let Some(app) = weak.upgrade()
+            && app.get_stage() == 4
+            && !app.get_host()
+            && app.get_interactive()
+        {
+            target.lock().unwrap().lock().unwrap().events.push(event);
+        }
+    });
+    let q = queue.clone();
+    ui.on_point(move |x, y| {
+        let normalize = |v: f32| (v.clamp(0., 1.) * 65535.).round() as u16;
+        q(Event::Move(normalize(x), normalize(y)));
+    });
+    let q = queue.clone();
+    ui.on_button(move |b, down| q(Event::Button(b as u8, down)));
+    let q = queue.clone();
+    ui.on_keyboard(move |k, down| q(Event::Key(k.to_string(), down)));
+    let q = queue.clone();
+    ui.on_wheel(move |dy| q(Event::Scroll(dy as i8)));
+    ui.on_release_input(move || queue(Event::Release));
     let cancel = current.clone();
     ui.on_stop(move || cancel.lock().unwrap().lock().unwrap().stop());
     let tray = ui.get_has_tray();

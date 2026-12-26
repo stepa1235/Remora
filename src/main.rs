@@ -1,5 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod capture;
+mod events;
+mod input;
 mod session;
 mod settings;
 mod wire;
@@ -70,6 +72,18 @@ mod tray {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // A hidden Hyprland workspace may suspend GPU swaps and stall the UI loop.
+    if std::env::var_os("SLINT_BACKEND").is_none()
+        && (cfg!(feature = "smoke")
+            || std::env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .contains("Hyprland"))
+    {
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("software".into())
+            .select()?;
+    }
     #[cfg(feature = "smoke")]
     if std::env::args().any(|arg| arg == "--smoke") {
         return smoke::run();
