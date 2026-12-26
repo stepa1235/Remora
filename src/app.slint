@@ -1,0 +1,142 @@
+import { LineEdit, ComboBox, CheckBox } from "std-widgets.slint";
+
+component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> primary;
+    callback pressed();
+    height: 40px;
+    border-radius: 8px;
+    background: primary ? (area.has-hover ? #996af7 : #804ae8) : selected ? #2b2043 : area.has-hover ? #222229 : transparent;
+    Text {
+        x: root.primary ? 0px : 14px;
+        width: parent.width - self.x;
+        horizontal-alignment: root.primary ? center : left;
+        vertical-alignment: center;
+        text: root.label;
+        color: root.primary ? white : root.selected ? #c4a8ff : #b6b6c4;
+        font-size: 15px;
+        font-weight: 550;
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.pressed(); } }
+}
+component Body inherits Text {
+    font-size: 14px;
+    color: #aaaab6;
+    wrap: word-wrap;
+    vertical-alignment: center;
+}
+component Heading inherits Body {
+    font-size: 21px;
+    font-weight: 650;
+    color: #f5f4fb;
+}
+export component App inherits Window {
+    title: "Remora";
+    icon: @image-url("../assets/remora.svg");
+    background: #111116;
+    min-width: 720px;
+    min-height: 460px;
+    preferred-width: 790px;
+    preferred-height: 480px;
+    in property <bool> system-ru;
+    in-out property <int> language;
+    in-out property <int> panel;
+    in-out property <bool> startup;
+    in property <bool> has-tray;
+    in property <bool> linux;
+    in-out property <bool> failed;
+    out property <bool> ru: language == 1 || (language == 0 && system-ru);
+    private property <int> page: 0;
+    in-out property <int> stage;
+    in property <bool> host;
+    in property <string> message;
+    in property <string> peer;
+    in property <image> frame;
+    callback start(bool,string);
+    callback stop();
+    callback confirm();
+    callback save();
+    callback toggle-startup(bool);
+    callback exit-app();
+    if stage == 0 : HorizontalLayout {
+        spacing: 1px;
+        Rectangle {
+            width: 194px;
+            background: #15151b;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 6px;
+                HorizontalLayout {
+                    height: 58px;
+                    padding-left: 10px;
+                    spacing: 10px;
+                    Image { width: 35px; source: @image-url("../assets/remora.svg"); image-fit: contain; }
+                    Heading { text: "Remora"; }
+                }
+                Action { label: ru ? "Подключение" : "Connect"; selected: page == 0; pressed => { page = 0; } }
+                Action { label: ru ? "Устройства" : "Devices"; selected: page == 1; pressed => { page = 1; } }
+                Action { label: ru ? "Настройки" : "Settings"; selected: page == 2; pressed => { page = 2; } }
+                Rectangle { vertical-stretch: 1; }
+                Body { width: 140px; x: 14px; text: ru ? "●  Локальный режим" : "●  Local mode"; }
+                Action { label: ru ? "Выйти" : "Quit"; pressed => { root.exit-app(); } }
+            }
+        }
+        Rectangle {
+            if page == 0 : VerticalLayout {
+                padding: 34px;
+                spacing: 15px;
+                Heading { text: ru ? "Прямое соединение" : "Direct connection"; }
+                Body { text: ru ? "Просмотр по IPv4 • TCP 48952" : "View only via IPv4 • TCP 48952"; }
+                HorizontalLayout {
+                    height: 44px;
+                    spacing: 8px;
+                    address := LineEdit { placeholder-text: "192.168.1.10"; accepted => { root.start(false,self.text); } }
+                    Action { label: ru ? "Подключиться" : "Connect"; width: 154px; primary: true; pressed => { root.start(false,address.text); } }
+                }
+                Body { color: #efab97; text: root.message; }
+                Rectangle { height: 1px; background: #303038; }
+                Heading { text: ru ? "Показать свой экран" : "Share your screen"; }
+                Body { text: ru ? "Запросы принимаются две минуты. Показ начнётся только после сверки кода и подтверждения." : "Listen for two minutes. Sharing starts only after code verification and approval."; }
+                if linux : Action { label: ru ? "Принимать запросы" : "Listen for requests"; primary: true; pressed => { root.start(true,""); } }
+                Rectangle { vertical-stretch: 1; }
+            }
+            if page == 1 : VerticalLayout {
+                padding: 34px;
+                spacing: 16px;
+                Heading { text: ru ? "Устройства" : "Devices"; }
+                Body { text: ru ? "Список устройств появится после подключения сервиса аккаунтов." : "Devices will appear once the account service is available."; }
+                Rectangle { vertical-stretch: 1; }
+            }
+            if page == 2 : VerticalLayout {
+                padding: 34px;
+                spacing: 12px;
+                Heading { text: ru ? "Настройки" : "Settings"; }
+                Body { text: ru ? "Язык интерфейса" : "Interface language"; }
+                ComboBox { model: [ru ? "Системный" : "System", "Русский", "English"]; current-index <=> root.language; selected(value) => { root.save(); } }
+                Body { text: ru ? "Панель будущего сеанса" : "Session toolbar preference"; }
+                ComboBox { model: [ru ? "Скрывать автоматически" : "Auto-hide", ru ? "Плавающая" : "Floating", ru ? "По горячей клавише" : "Keyboard shortcut"]; current-index <=> root.panel; selected(value) => { root.save(); } }
+                if linux : CheckBox { text: ru ? "Запускать при входе в систему" : "Launch at login"; checked <=> root.startup; toggled => { root.toggle-startup(self.checked); } }
+                Body { text: has-tray ? (ru ? "При закрытии окно сворачивается в трей." : "Closing the window minimizes to tray.") : (ru ? "Трей недоступен. Закрытие завершит приложение." : "Tray unavailable. Closing quits the app."); }
+                if failed : Body { color: #ff9988; text: ru ? "Не удалось сохранить настройки" : "Could not save preferences"; }
+                Rectangle { vertical-stretch: 1; }
+                Body { text: "Remora  0.2.0"; }
+            }
+        }
+    }
+
+    if stage > 0 : VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+        Heading { text: stage == 1 ? (host ? (ru ? "Ожидание запроса • TCP 48952" : "Listening • TCP 48952") : (ru ? "Подключение…" : "Connecting…")) : stage == 2 ? (ru ? "Сверьте код по голосовой связи" : "Compare the code over a voice call") : stage == 3 ? (ru ? "Ждём подтверждения" : "Waiting for approval") : host ? (ru ? "● Идёт показ всех экранов" : "● Sharing all screens") : (ru ? "Просмотр экрана" : "Viewing screen"); }
+        if stage > 1 : Heading { text: root.peer; color: #bd9fff; }
+        if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит все мониторы и курсор. Если код отличается, отклоните запрос." : "Your peer will see all displays and the cursor. Reject mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
+        if stage == 4 && !host : Image { source: root.frame; image-fit: contain; min-height: 100px; min-width: 100px; vertical-stretch: 1; }
+        if stage != 4 || host : Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
+            spacing: 12px;
+            Action { label: ru ? "Остановить" : "Stop"; selected: true; pressed => { root.stop(); } }
+            if stage == 2 : Action { label: host ? (ru ? "Код совпал • Показать" : "Codes match • Share") : (ru ? "Код совпал" : "Codes match"); primary: true; pressed => { root.stage = 3; root.confirm(); } }
+        }
+    }
+}

@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+cargo build --locked
+bin="$HOME/.local/bin/remora"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/debug/remora" "$bin.new"
+mv "$bin.new" "$bin"
+install -Dm644 assets/remora.svg "$data/icons/hicolor/scalable/apps/remora.svg"
+mkdir -p "$data/applications"
+cat > "$data/applications/remora.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Remora
+Comment=Remote desktop preview
+Comment[ru]=Предварительная версия удалённого рабочего стола
+Exec="$bin"
+Icon=remora
+Terminal=false
+Categories=Network;RemoteAccess;
+DESKTOP
+if command -v update-desktop-database >/dev/null; then
+    update-desktop-database "$data/applications"
+fi
