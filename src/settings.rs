@@ -36,6 +36,48 @@ impl Settings {
 }
 
 #[cfg(target_os = "linux")]
+fn desktop_exec(exe: &Path) -> io::Result<String> {
+    let path = exe
+        .to_str()
+        .filter(|s| exe.is_absolute() && !s.chars().any(char::is_control))
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut escaped = String::new();
+    for ch in path.chars() {
+        // The Desktop Entry string is unescaped once before Exec quoting
+        // is parsed. Percent signs introduce field codes and must be doubled.
+        match ch {
+            '%' => escaped.push('%'),
+            '\\' => {
+                escaped.push_str(r"\\\\");
+                continue;
+            }
+            '"' | '$' | '`' => escaped.push_str(r"\\"),
+            _ => {}
+        }
+        escaped.push(ch);
+    }
+    Ok(format!("\"{escaped}\" --tray"))
+}
+
+#[cfg(target_os = "linux")]
+fn startup_exe() -> io::Result<std::path::PathBuf> {
+    use std::{env, path::PathBuf};
+    let exe = env::current_exe()?;
+    // The AppImage's mount point is temporary. Only honor these variables
+    // when the running binary really is the payload inside that mount.
+    if let Some(dir) = env::var_os("APPDIR").map(PathBuf::from)
+        && dir.is_absolute()
+        && dir.join("usr/bin/remora") == exe
+    {
+        return env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|file| file.is_absolute() && file.is_file())
+            .ok_or_else(|| io::ErrorKind::NotFound.into());
+    }
+    Ok(exe)
+}
+
+#[cfg(target_os = "linux")]
 pub fn startup(path: &Path, enabled: bool) -> io::Result<()> {
     if !enabled {
         return match fs::remove_file(path) {
@@ -43,15 +85,25 @@ pub fn startup(path: &Path, enabled: bool) -> io::Result<()> {
             other => other,
         };
     }
-    let exe = std::env::current_exe()?;
+    let exec = desktop_exec(&startup_exe()?)?;
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(
         path,
         format!(
-            "[Desktop Entry]\nType=Application\nName=Remora\nExec=\"{}\" --tray\nIcon=remora\nTerminal=false\n",
-            exe.display()
+            "[Desktop Entry]\nType=Application\nName=Remora\nExec={exec}\nIcon=remora\nTerminal=false\n"
         ),
     )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn desktop_command_quotes_paths_and_disallows_extra_lines() {
+    assert_eq!(
+        desktop_exec(Path::new("/tmp/Remora 100%.AppImage")).unwrap(),
+        "\"/tmp/Remora 100%%.AppImage\" --tray"
+    );
+    assert!(desktop_exec(Path::new("not-absolute")).is_err());
+    assert!(desktop_exec(Path::new("/tmp/Remora\nOther=1")).is_err());
 }
 
 #[test]

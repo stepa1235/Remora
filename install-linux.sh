@@ -1,10 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cargo build --release --locked
+if [ -f Cargo.toml ]; then
+    cargo build --release --locked
+    client="${CARGO_TARGET_DIR:-target}/release/remora"
+else
+    client=./remora
+    test -x "$client"
+fi
 bin="$HOME/.local/bin/remora"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
-install -Dm755 "${CARGO_TARGET_DIR:-target}/release/remora" "$bin.new"
+install -Dm755 "$client" "$bin.new"
 mv "$bin.new" "$bin"
 install -Dm644 assets/remora.svg "$data/icons/hicolor/scalable/apps/remora.svg"
 mkdir -p "$data/applications"

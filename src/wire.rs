@@ -210,16 +210,26 @@ mod tests {
             assert_eq!(wire.recv_limited(8).unwrap(), b"approved");
             wire.send(b"ok").unwrap();
             let (mut tx, mut rx) = wire.split().unwrap();
+            let (input_received, first_input) = std::sync::mpsc::channel();
             let controls = thread::spawn(move || {
                 for n in 0..16u8 {
                     assert_eq!(rx.recv_limited(1).unwrap(), [n]);
+                    if n == 0 {
+                        input_received.send(()).unwrap();
+                    }
                 }
                 assert_eq!(
                     rx.recv_limited(1).unwrap_err().kind(),
                     io::ErrorKind::InvalidData
                 );
             });
-            tx.send(&vec![0x4e; SIZE]).unwrap();
+            // Hold the frame body until a control has arrived. A receiver
+            // holding the transport lock across a blocking read deadlocks here.
+            tx.0.send_record(&(SIZE as u32).to_be_bytes()).unwrap();
+            first_input.recv_timeout(Duration::from_secs(5)).unwrap();
+            for chunk in vec![0x4e; SIZE].chunks(CHUNK) {
+                tx.0.send_record(chunk).unwrap();
+            }
             controls.join().unwrap();
         });
         let (mut wire, _) = session(TcpStream::connect(addr).unwrap(), false);
@@ -244,8 +254,11 @@ mod tests {
         for n in 0..16u8 {
             tx.send(&[n]).unwrap();
         }
-        tx.send(b"too long").unwrap();
         media.join().unwrap();
+        // Test the size limit only after the full frame has arrived. Sending
+        // a body the receiver must ignore would leave unread bytes and cause
+        // a TCP reset on close, potentially discarding the in-flight frame.
+        tx.0.send_record(&8u32.to_be_bytes()).unwrap();
         host.join().unwrap();
     }
 }
