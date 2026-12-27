@@ -1,0 +1,128 @@
+name: Desktop
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+
+jobs:
+  desktop:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and headless test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake nasm pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev \
+            libfontconfig1-dev libxcb1-dev libx11-dev xauth xvfb fonts-dejavu-core
+
+      - name: Select stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+          rustup default stable
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Test release configuration
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Test native capture and input on a virtual X server
+        if: runner.os == 'Linux'
+        env:
+          REMORA_TEST_XVFB: '1'
+          XDG_SESSION_TYPE: x11
+        run: |
+          xvfb-run -a -s '-screen 0 1920x1080x24' cargo test --release --locked \
+            --target ${{ matrix.target }} linux_capture::xvfb::capture_and_release -- --exact --ignored
+
+      - name: Build synthetic client
+        run: cargo build --release --locked --target ${{ matrix.target }} --features smoke
+
+      - name: Exercise Linux clients on the loopback interface
+        if: runner.os == 'Linux'
+        env:
+          SLINT_BACKEND: winit-software
+        run: |
+          bin=target/${{ matrix.target }}/release/remora
+          timeout 45s xvfb-run -a "$bin" --smoke
+          timeout 45s xvfb-run -a "$bin" --smoke --control --audio
+          timeout 45s xvfb-run -a "$bin" --smoke --withdraw
+          timeout 45s xvfb-run -a "$bin" --smoke --early-reject
+          timeout 50s xvfb-run -a python3 tests/interop.py --host "$bin" --viewer "$bin"
+
+      - name: Exercise Windows clients on the loopback interface
+        if: runner.os == 'Windows'
+        env:
+          SLINT_BACKEND: winit-software
+        shell: pwsh
+        run: |
+          $bin = 'target/${{ matrix.target }}/release/remora.exe'
+          foreach ($flags in '--smoke', '--smoke --control --audio') {
+            $process = Start-Process -FilePath $bin -ArgumentList $flags -PassThru
+            if (-not $process.WaitForExit(45000)) {
+              $process.Kill()
+              throw "Timed out running $flags"
+            }
+            if ($process.ExitCode -ne 0) { throw "Failed running $flags" }
+          }
+
+      # Restore the normal binary after the synthetic build.
+      - name: Build desktop client
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check Windows metadata and stage portable files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/${{ matrix.target }}/release/remora.exe"
+          $version = (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json).packages |
+            Where-Object name -eq 'remora' | Select-Object -ExpandProperty version
+          if ($exe.VersionInfo.ProductName -ne 'Remora' -or $exe.VersionInfo.ProductVersion -ne $version) {
+            throw "Unexpected Windows version information"
+          }
+          New-Item -ItemType Directory -Path dist/windows -Force
+          Copy-Item $exe.FullName, README.md, TESTING.md, LICENSE -Destination dist/windows/
+
+      - name: Stage Linux files with executable permissions
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          tar -czf dist/remora-linux-x86_64.tar.gz LICENSE README.md TESTING.md assets/remora.svg \
+            -C target/${{ matrix.target }}/release remora
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remora-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
