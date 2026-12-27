@@ -1,9 +1,29 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(
+    all(target_os = "windows", not(feature = "smoke")),
+    windows_subsystem = "windows"
+)]
+mod audio;
 mod capture;
 mod events;
+#[cfg(any(test, feature = "smoke"))]
+mod fixture;
 mod input;
+#[cfg(all(target_os = "linux", not(feature = "smoke")))]
+mod linux_capture;
+mod media;
+mod nvenc;
+mod picture;
 mod session;
 mod settings;
+#[cfg(not(feature = "smoke"))]
+mod sound_device;
+mod video;
+#[cfg(all(target_os = "windows", not(feature = "smoke")))]
+mod windows_capture;
+#[cfg(target_os = "windows")]
+mod windows_shell;
+#[cfg(target_os = "windows")]
+mod windows_startup;
 mod wire;
 use settings::Settings;
 use slint::ComponentHandle;
@@ -50,8 +70,8 @@ mod tray {
                 .into(),
                 StandardItem {
                     label: if self.ru { "Выйти" } else { "Quit" }.into(),
-                    activate: Box::new(|_| {
-                        let _ = slint::quit_event_loop();
+                    activate: Box::new(|tray: &mut Self| {
+                        let _ = tray.ui.upgrade_in_event_loop(|ui| ui.invoke_exit_app());
                     }),
                     ..Default::default()
                 }
@@ -92,17 +112,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = dir.join("remora/preferences.json");
     let prefs = Settings::read(&path);
     let ui = App::new()?;
+    #[cfg(target_os = "linux")]
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
         .find(|s| !s.is_empty())
         .unwrap_or_default();
+    #[cfg(target_os = "linux")]
     ui.set_system_ru(locale.starts_with("ru"));
+    #[cfg(target_os = "windows")]
+    ui.set_system_ru(windows_shell::system_ru());
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_profile(prefs.profile);
+    ui.set_hardware(!prefs.software_only);
     ui.set_language(prefs.language);
+    let weak = ui.as_weak();
+    ui.on_refresh(move || {
+        if let Some(app) = weak.upgrade() {
+            let mut addrs: Vec<_> = if_addrs::get_if_addrs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| !a.is_loopback())
+                .map(|a| a.ip())
+                .filter(|ip| {
+                    !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !matches!(ip,std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
+                })
+                .collect();
+            addrs.sort_unstable();
+            addrs.dedup();
+            let strings: Vec<slint::SharedString> =
+                addrs.into_iter().map(|ip| ip.to_string().into()).collect();
+            app.set_addresses(std::rc::Rc::new(slint::VecModel::from(strings)).into());
+        }
+    });
     ui.set_panel(prefs.panel);
     #[cfg(target_os = "linux")]
     let tray = {
-        ui.set_linux(true);
         let file = dir.join("autostart/remora.desktop");
         ui.set_startup(file.is_file());
         let weak = ui.as_weak();
@@ -114,7 +161,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         tray::spawn(&ui)
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "windows")]
+    let tray = {
+        ui.set_startup(windows_startup::update(None).unwrap_or(false));
+        let weak = ui.as_weak();
+        ui.on_toggle_startup(move |enabled| {
+            if let Some(app) = weak.upgrade() {
+                let result = windows_startup::update(Some(enabled));
+                app.set_failed(result.is_err());
+                app.set_startup(result.unwrap_or(!enabled));
+            }
+        });
+        windows_shell::spawn(&ui)
+    };
     ui.set_has_tray(tray.is_some());
     session::install(&ui);
     let weak = ui.as_weak();
@@ -123,16 +182,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let prefs = Settings {
                 language: app.get_language(),
                 panel: app.get_panel(),
+                software_only: !app.get_hardware(),
+                profile: app.get_profile(),
             };
             app.set_failed(prefs.write(&path).is_err());
+            #[cfg(target_os = "windows")]
+            if let Some(t) = &tray {
+                t.set_ru(app.get_ru());
+            }
             #[cfg(target_os = "linux")]
             if let Some(t) = &tray {
                 t.update(|t| t.ru = app.get_ru());
             }
         }
-    });
-    ui.on_exit_app(|| {
-        let _ = slint::quit_event_loop();
     });
     if ui.get_has_tray() {
         if !std::env::args().any(|arg| arg == "--tray") {

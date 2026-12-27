@@ -1,10 +1,10 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cargo build --locked
+cargo build --release --locked
 bin="$HOME/.local/bin/remora"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
-install -Dm755 "${CARGO_TARGET_DIR:-target}/debug/remora" "$bin.new"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/remora" "$bin.new"
 mv "$bin.new" "$bin"
 install -Dm644 assets/remora.svg "$data/icons/hicolor/scalable/apps/remora.svg"
 mkdir -p "$data/applications"
@@ -12,8 +12,8 @@ cat > "$data/applications/remora.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Remora
-Comment=Remote desktop preview
-Comment[ru]=Предварительная версия удалённого рабочего стола
+Comment=Share and control desktops with permission
+Comment[ru]=Просмотр экрана и управление с разрешения владельца
 Exec="$bin"
 Icon=remora
 Terminal=false

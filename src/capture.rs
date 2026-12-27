@@ -5,44 +5,6 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 3840 * 2160;
 
-/// Capture the full Wayland desktop in memory only. Called after local approval.
-#[cfg(target_os = "linux")]
-pub fn frame() -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    // Bound the lifetime of a compositor request even if no frame arrives.
-    let mut child = Command::new("timeout")
-        .args([
-            "-k", "1s", "3s", "grim", "-c", "-s", "0.6", "-t", "jpeg", "-q", "75", "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut bytes = Vec::new();
-    let result = child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes);
-    let status = child.wait()?;
-    result?;
-    if !status.success() {
-        return Err(io::Error::other(format!("grim failed: {status}")));
-    }
-    check_size(&bytes)?;
-    Ok(bytes)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn frame() -> io::Result<Vec<u8>> {
-    Err(io::Error::new(
-        ErrorKind::Unsupported,
-        "Wayland capture only",
-    ))
-}
-
 fn check_size(data: &[u8]) -> io::Result<()> {
     if data.is_empty() || data.len() > MAX_BYTES {
         return Err(io::Error::new(ErrorKind::InvalidData, "invalid frame size"));

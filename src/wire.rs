@@ -3,6 +3,7 @@
 use std::{
     io::{self, Read, Write},
     net::TcpStream,
+    sync::{Arc, Mutex},
 };
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
@@ -11,7 +12,7 @@ const TAG: usize = 16;
 
 pub struct Wire {
     socket: TcpStream,
-    transport: snow::TransportState,
+    transport: Arc<Mutex<snow::TransportState>>,
     scratch: Vec<u8>,
 }
 
@@ -29,7 +30,7 @@ pub fn handshake(mut socket: TcpStream, host: bool) -> io::Result<(Wire, String)
     let builder = builder
         .local_private_key(&key.private)
         .map_err(invalid)?
-        .prologue(b"Remora direct view v1")
+        .prologue(b"Remora direct media v2")
         .map_err(invalid)?;
     let mut state = if host {
         builder.build_responder()
@@ -61,14 +62,44 @@ pub fn handshake(mut socket: TcpStream, host: bool) -> io::Result<(Wire, String)
     Ok((
         Wire {
             socket,
-            transport,
+            transport: Arc::new(Mutex::new(transport)),
             scratch: vec![0; CHUNK + TAG],
         },
         code,
     ))
 }
 
+/// Directional wrappers have no Clone implementation. Each direction has
+/// exactly one TCP user, preserving the order of its Noise records.
+pub struct Writer(Wire);
+pub struct Reader(Wire);
+
+impl Writer {
+    pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.send(data)
+    }
+}
+
+impl Reader {
+    pub fn recv(&mut self) -> io::Result<Vec<u8>> {
+        self.0.recv()
+    }
+
+    pub fn recv_limited(&mut self, max: usize) -> io::Result<Vec<u8>> {
+        self.0.recv_limited(max)
+    }
+}
+
 impl Wire {
+    pub fn split(self) -> io::Result<(Writer, Reader)> {
+        let reader = Self {
+            socket: self.socket.try_clone()?,
+            transport: Arc::clone(&self.transport),
+            scratch: vec![0; CHUNK + TAG],
+        };
+        Ok((Writer(self), Reader(reader)))
+    }
+
     // The total length is encrypted and authenticated before allocating the body.
     pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
         if data.len() > MAX_MESSAGE {
@@ -85,18 +116,28 @@ impl Wire {
     }
 
     fn send_record(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let n = self
-            .transport
-            .write_message(bytes, &mut self.scratch)
-            .map_err(invalid)?;
+        // Never hold the Noise state while waiting for the peer or network.
+        let n = {
+            let mut state = self
+                .transport
+                .lock()
+                .map_err(|_| io::Error::other("transport unavailable"))?;
+            state
+                .write_message(bytes, &mut self.scratch)
+                .map_err(invalid)?
+        };
         self.socket.write_all(&self.scratch[..n])
     }
 
     pub fn recv(&mut self) -> io::Result<Vec<u8>> {
+        self.recv_limited(MAX_MESSAGE)
+    }
+
+    pub fn recv_limited(&mut self, max: usize) -> io::Result<Vec<u8>> {
         let mut size = [0; 4];
         self.recv_record(&mut size)?;
         let len = u32::from_be_bytes(size) as usize;
-        if len > MAX_MESSAGE {
+        if len > max.min(MAX_MESSAGE) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "message too large",
@@ -113,6 +154,8 @@ impl Wire {
         let record = &mut self.scratch[..bytes.len() + TAG];
         self.socket.read_exact(record)?;
         self.transport
+            .lock()
+            .map_err(|_| io::Error::other("transport unavailable"))?
             .read_message(record, bytes)
             .map_err(invalid)?;
         Ok(())
@@ -155,5 +198,54 @@ mod tests {
         }
         assert_eq!(wire.recv().unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(host.join().unwrap(), code);
+    }
+
+    #[test]
+    fn concurrent_media_and_control_after_approval() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        const SIZE: usize = 12 * CHUNK + 1;
+        let host = thread::spawn(move || {
+            let (mut wire, _) = session(listener.accept().unwrap().0, true);
+            assert_eq!(wire.recv_limited(8).unwrap(), b"approved");
+            wire.send(b"ok").unwrap();
+            let (mut tx, mut rx) = wire.split().unwrap();
+            let controls = thread::spawn(move || {
+                for n in 0..16u8 {
+                    assert_eq!(rx.recv_limited(1).unwrap(), [n]);
+                }
+                assert_eq!(
+                    rx.recv_limited(1).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            });
+            tx.send(&vec![0x4e; SIZE]).unwrap();
+            controls.join().unwrap();
+        });
+        let (mut wire, _) = session(TcpStream::connect(addr).unwrap(), false);
+        wire.send(b"approved").unwrap();
+        assert_eq!(wire.recv_limited(2).unwrap(), b"ok");
+        let (mut tx, mut rx) = wire.split().unwrap();
+        // Wait for the first bytes of media, but do not finish receiving until
+        // controls start. A reader holding the shared lock would block writes.
+        let (started, wait) = std::sync::mpsc::channel();
+        let media = thread::spawn(move || {
+            let mut header = [0; 4];
+            rx.0.recv_record(&mut header).unwrap();
+            assert_eq!(u32::from_be_bytes(header) as usize, SIZE);
+            started.send(()).unwrap();
+            let mut data = vec![0; SIZE];
+            for chunk in data.chunks_mut(CHUNK) {
+                rx.0.recv_record(chunk).unwrap();
+            }
+            assert!(data.iter().all(|&b| b == 0x4e));
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        for n in 0..16u8 {
+            tx.send(&[n]).unwrap();
+        }
+        tx.send(b"too long").unwrap();
+        media.join().unwrap();
+        host.join().unwrap();
     }
 }

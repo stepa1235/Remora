@@ -1,0 +1,4 @@
+# OpenH264 compiles several libraries. Disable cc's repeated dynamic runtime
+# links for MinGW. The final executable links the runtime once in build.rs.
+[env]
+CXXSTDLIB_x86_64_pc_windows_gnu = ""

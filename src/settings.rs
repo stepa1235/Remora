@@ -6,6 +6,8 @@ use std::{fs, io, path::Path};
 pub struct Settings {
     pub language: i32,
     pub panel: i32,
+    pub profile: i32,
+    pub software_only: bool,
 }
 
 impl Settings {
@@ -19,6 +21,9 @@ impl Settings {
         }
         if !(0..=2).contains(&prefs.panel) {
             prefs.panel = 0;
+        }
+        if !(0..=3).contains(&prefs.profile) {
+            prefs.profile = 0;
         }
         prefs
     }
@@ -55,6 +60,8 @@ fn preference_roundtrip() {
     let prefs = Settings {
         language: 1,
         panel: 2,
+        profile: 3,
+        software_only: true,
     };
     prefs.write(&path).unwrap();
     assert_eq!(Settings::read(&path), prefs);

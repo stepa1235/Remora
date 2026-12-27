@@ -1,0 +1,557 @@
+//! One authenticated, full-duplex session. No device is opened until both
+//! parties have approved. Media and input have independent producers; the
+//! network writer is the sole owner of its direction's ordered Noise stream.
+use crate::{
+    App, audio, events,
+    input::Controller,
+    picture::Source,
+    session::{Grants, State},
+    video::{Codec, Decoder, Encoder},
+    wire::{Reader, Wire, Writer},
+};
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender, TrySendError, bounded, select_biased};
+use slint::Weak;
+use std::{
+    io,
+    net::TcpStream,
+    sync::atomic::{AtomicU32, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const VIDEO_NV: u8 = 1;
+const VIDEO_CPU: u8 = 2;
+const VIDEO_JPEG: u8 = 3;
+const AUDIO: u8 = 4;
+const AUDIO_OFF: u8 = 5;
+const ACK: u8 = 6;
+const INPUT: u8 = 7;
+const CONTROL_OFF: u8 = 8;
+const MAX_IN_FLIGHT: u32 = 4;
+const SHORT: Duration = Duration::from_millis(20);
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unexpected session packet")
+}
+fn disconnected() -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
+}
+fn approved(data: &[u8]) -> io::Result<Grants> {
+    match data {
+        [b'O', b'K', control @ 0..=1, audio @ 0..=1] => Ok(Grants {
+            control: *control != 0,
+            audio: *audio != 0,
+        }),
+        _ => Err(invalid()),
+    }
+}
+fn number(data: &[u8]) -> io::Result<u32> {
+    Ok(u32::from_be_bytes(data.try_into().map_err(|_| invalid())?))
+}
+
+pub fn run(
+    ui: &Weak<App>,
+    c: &State,
+    socket: TcpStream,
+    mut wire: Wire,
+    host: bool,
+    mut grant: Grants,
+) -> io::Result<()> {
+    let mut device = None;
+    c.check()?;
+    if host {
+        if grant.control && !cfg!(feature = "smoke") {
+            device = Controller::new()
+                .map_err(|e| eprintln!("Input unavailable: {e}"))
+                .ok();
+            grant.control = device.is_some();
+        }
+        c.check()?;
+        wire.send(&[b'O', b'K', u8::from(grant.control), u8::from(grant.audio)])?;
+    } else {
+        grant = approved(&wire.recv_limited(4)?)?;
+    }
+    c.check()?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    let (writer, reader) = wire.split()?;
+    ui.upgrade_in_event_loop(move |app| {
+        app.set_interactive(grant.control);
+        app.set_audio_on(grant.audio);
+        app.set_stage(4);
+    })
+    .map_err(io::Error::other)?;
+    if host {
+        share(ui, c, writer, reader, grant, device)
+    } else {
+        watch(ui, c, writer, reader, grant)
+    }
+}
+
+// If a media worker exits, also interrupt all blocking network reads/writes.
+// Record the originating failure before the other threads report shutdown.
+fn worker(c: &State, work: impl FnOnce() -> io::Result<()>) {
+    struct Close<'a>(&'a State);
+    impl Drop for Close<'_> {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+    let _close = Close(c);
+    if let Err(e) = work()
+        && c.check().is_ok()
+    {
+        c.fail(e);
+    }
+}
+
+fn send<T>(c: &State, tx: &Sender<T>, mut data: T) -> io::Result<()> {
+    loop {
+        c.check()?;
+        match tx.send_timeout(data, SHORT) {
+            Ok(()) => return Ok(()),
+            Err(SendTimeoutError::Disconnected(_)) => return Err(disconnected()),
+            Err(SendTimeoutError::Timeout(value)) => data = value,
+        }
+    }
+}
+
+fn audio_status(ui: &Weak<App>, failed: bool) {
+    let _ = ui.upgrade_in_event_loop(move |app| {
+        app.set_audio_on(false);
+        app.set_audio_failed(failed);
+    });
+}
+
+fn audio_capture(ui: &Weak<App>, c: &State, tx: Sender<Vec<u8>>) {
+    let result = audio::record(&c.audio_stop, |mut encoded| {
+        encoded.insert(0, AUDIO);
+        match tx.try_send(encoded) {
+            Err(TrySendError::Disconnected(_)) => Err(disconnected()),
+            _ => Ok(()), // discard if the bounded media queue is full
+        }
+    });
+    if c.check().is_ok() {
+        let failed = result.is_err();
+        if let Err(e) = result {
+            eprintln!("System audio unavailable: {e}");
+        }
+        c.audio_stop.store(true, Ordering::Release);
+        audio_status(ui, failed);
+        let _ = send(c, &tx, vec![AUDIO_OFF, u8::from(failed)]);
+    }
+}
+
+#[derive(Default)]
+struct Flight {
+    sent: AtomicU32,
+    acked: AtomicU32,
+}
+impl Flight {
+    fn ack(&self, id: u32) -> io::Result<()> {
+        if self.acked.load(Ordering::Acquire).checked_add(1) != Some(id)
+            || id > self.sent.load(Ordering::Acquire)
+        {
+            return Err(invalid());
+        }
+        self.acked.store(id, Ordering::Release);
+        Ok(())
+    }
+
+    fn wait(&self, c: &State, id: u32) -> io::Result<()> {
+        let start = Instant::now();
+        while id.saturating_sub(self.acked.load(Ordering::Acquire)) > MAX_IN_FLIGHT {
+            c.check()?;
+            if start.elapsed() > TIMEOUT {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        c.check()
+    }
+}
+
+fn share(
+    ui: &Weak<App>,
+    c: &State,
+    mut writer: Writer,
+    mut reader: Reader,
+    grant: Grants,
+    mut device: Option<Controller>,
+) -> io::Result<()> {
+    let flight = Flight::default();
+    let (tx, rx) = bounded::<Vec<u8>>(5);
+    let (keys, batches) = bounded(8);
+    thread::scope(|s| {
+        if grant.audio {
+            s.spawn(|| audio_capture(ui, c, tx.clone()));
+        }
+        s.spawn(|| worker(c, || capture(ui, c, &tx, &flight)));
+        s.spawn(|| {
+            worker(c, || {
+                loop {
+                    c.check()?;
+                    let Ok(data) = rx.recv_timeout(SHORT) else {
+                        continue;
+                    };
+                    if data[0] == AUDIO && c.audio_stop.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if matches!(data[0], VIDEO_NV | VIDEO_CPU | VIDEO_JPEG) {
+                        flight.sent.store(number(&data[1..5])?, Ordering::Release);
+                    }
+                    writer.send(&data)?;
+                }
+            })
+        });
+        s.spawn(|| {
+            worker(c, || {
+                loop {
+                    c.check()?;
+                    let packet = reader.recv_limited(8193)?;
+                    match packet.split_first() {
+                        Some((&ACK, bytes)) => flight.ack(number(bytes)?)?,
+                        Some((&INPUT, bytes)) if grant.control => {
+                            // Ignore messages still in flight after revocation.
+                            // Under overload release held buttons instead of
+                            // silently discarding an arbitrary key-up.
+                            if !c.control_stop.load(Ordering::Acquire)
+                                && keys.try_send(events::parse(bytes)?).is_err()
+                            {
+                                c.revoke_control();
+                            }
+                        }
+                        Some((&AUDIO_OFF, [])) if grant.audio => {
+                            c.audio_stop.store(true, Ordering::Release);
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+            })
+        });
+        if grant.control {
+            // The input device stays on its creator thread. Dropping it
+            // releases keys even if the remote end stops responding.
+            'active: while !c.control_stop.load(Ordering::Acquire) {
+                select_biased! {
+                    recv(c.wake) -> _ => break,
+                    recv(batches) -> batch => {
+                        let Ok(batch) = batch else { break };
+                        for event in batch {
+                            if c.control_stop.load(Ordering::Acquire) { break 'active; }
+                            if let Some(input) = device.as_mut()
+                                && let Err(e) = input.apply(&event)
+                            {
+                                eprintln!("Control stopped: {e}");
+                                c.revoke_control();
+                                break 'active;
+                            }
+                            #[cfg(feature = "smoke")]
+                            crate::smoke::observe(event);
+                        }
+                    }
+                }
+            }
+            drop(device.take());
+            if c.check().is_ok() {
+                let _ = ui.upgrade_in_event_loop(|app| {
+                    app.set_interactive(false);
+                    app.set_grant(false);
+                });
+                let _ = send(c, &tx, vec![CONTROL_OFF]);
+            }
+        }
+    });
+    Ok(())
+}
+
+struct Stats {
+    since: Instant,
+    frames: u32,
+    bytes: usize,
+    first: bool,
+}
+impl Stats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            frames: 0,
+            bytes: 0,
+            first: true,
+        }
+    }
+    fn update(&mut self, ui: &Weak<App>, size: (u32, u32), codec: &str, bytes: usize) {
+        self.frames += 1;
+        self.bytes += bytes;
+        let time = self.since.elapsed().as_secs_f32();
+        if !self.first && time < 1.0 {
+            return;
+        }
+        let mut line = format!("{codec}  ·  {}×{}", size.0, size.1);
+        if !self.first {
+            let fps = self.frames as f32 / time;
+            let rate = self.bytes as f32 * 8.0 / time / 1e6;
+            let speed = if rate < 1.0 {
+                format!("{:.0} kb/s", rate * 1000.0)
+            } else {
+                format!("{rate:.1} Mb/s")
+            };
+            line.push_str(&format!("  ·  {fps:.0} FPS  ·  {speed}"));
+        }
+        // Start measuring at the first frame, excluding device startup.
+        self.since = Instant::now();
+        self.frames = 0;
+        self.bytes = 0;
+        self.first = false;
+        let _ = ui.upgrade_in_event_loop(move |app| app.set_stats(line.into()));
+    }
+}
+
+// Keep the clock on its original timeline across normal scheduler jitter.
+// After a stall, resume at the current time without a burst of old frames.
+fn next_capture(previous: Instant, interval: Duration, now: Instant) -> Instant {
+    (previous + interval).max(now)
+}
+
+fn capture(ui: &Weak<App>, c: &State, tx: &Sender<Vec<u8>>, flight: &Flight) -> io::Result<()> {
+    c.check()?;
+    let mut source = Source::new()?;
+    let profile = c.options.profile;
+    let (_, _, fps, bitrate) = profile.target();
+    let mut size = (0, 0);
+    let mut encoder = None;
+    let mut stats = Stats::new();
+    let mut id = 1u32;
+    let mut due = Instant::now();
+    loop {
+        flight.wait(c, id)?;
+        let image = profile.adjust(source.next()?)?;
+        c.check()?;
+        if size != image.dimensions() {
+            size = image.dimensions();
+            encoder = Some(Encoder::new(
+                size.0,
+                size.1,
+                fps,
+                bitrate,
+                c.options.prefer_nvenc,
+            )?);
+        }
+        let active = encoder.as_mut().ok_or_else(invalid)?;
+        if let Some(bytes) = active.encode(&image)? {
+            let kind = match active.codec() {
+                Codec::H264 if active.name() == "NVENC" => VIDEO_NV,
+                Codec::H264 => VIDEO_CPU,
+                Codec::Jpeg => VIDEO_JPEG,
+            };
+            let mut packet = Vec::with_capacity(bytes.len() + 5);
+            packet.push(kind);
+            packet.extend_from_slice(&id.to_be_bytes());
+            packet.extend_from_slice(&bytes);
+            send(c, tx, packet)?;
+            stats.update(
+                ui,
+                size,
+                &format!("{} · {}", source.name(), active.name()),
+                bytes.len(),
+            );
+            id = id.checked_add(1).ok_or_else(invalid)?;
+        }
+        let cap = match active.name() {
+            "JPEG" => 15,
+            "OpenH264" => 60,
+            _ => fps,
+        };
+        let interval = Duration::from_secs_f64(1.0 / f64::from(fps.min(cap)));
+        due = next_capture(due, interval, Instant::now());
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+}
+
+fn watch(
+    ui: &Weak<App>,
+    c: &State,
+    mut writer: Writer,
+    mut reader: Reader,
+    grant: Grants,
+) -> io::Result<()> {
+    let (tx, video) = bounded::<Vec<u8>>(MAX_IN_FLIGHT as usize);
+    let (sounds, audio_rx) = bounded::<Vec<u8>>(5);
+    let (responses, ack) = bounded::<Vec<u8>>(8);
+    thread::scope(|s| {
+        if grant.audio {
+            s.spawn(|| {
+                if let Err(e) = audio::play(&c.audio_stop, &c.muted, audio_rx)
+                    && c.check().is_ok()
+                {
+                    eprintln!("Audio playback unavailable: {e}");
+                    audio_status(ui, true);
+                    c.audio_stop.store(true, Ordering::Release);
+                    let _ = send(c, &responses, vec![AUDIO_OFF]);
+                }
+            });
+        }
+        s.spawn(|| worker(c, || display(ui, c, &video, &responses)));
+        s.spawn(|| {
+            worker(c, || {
+                loop {
+                    c.check()?;
+                    select_biased! {
+                        recv(ack)->reply=>writer.send(&reply.map_err(|_|disconnected())?)?,
+                        recv(c.wake)->_=>{
+                            c.check()?;
+                            if grant.control && !c.control_stop.load(Ordering::Acquire) {
+                                let mut bytes=c.events.lock().unwrap().take();
+                                if bytes!=b"[]" {
+                                    bytes.insert(0,INPUT);
+                                    writer.send(&bytes)?;
+                                }
+                            }
+                        }
+                        default(SHORT)=>{}
+                    }
+                }
+            })
+        });
+        worker(c, || {
+            let mut sequence = 0u32;
+            let mut audio_on = grant.audio;
+            let mut control_on = grant.control;
+            loop {
+                c.check()?;
+                let bytes = reader.recv()?;
+                match bytes.first().copied() {
+                    Some(VIDEO_NV | VIDEO_CPU | VIDEO_JPEG) if bytes.len() > 5 => {
+                        sequence = sequence.checked_add(1).ok_or_else(invalid)?;
+                        if number(&bytes[1..5])? != sequence {
+                            return Err(invalid());
+                        }
+                        send(c, &tx, bytes)?;
+                    }
+                    Some(AUDIO) if audio_on && (2..=1276).contains(&bytes.len()) => {
+                        if !c.audio_stop.load(Ordering::Acquire) {
+                            let _ = sounds.try_send(bytes[1..].to_vec());
+                        }
+                    }
+                    Some(CONTROL_OFF) if control_on && bytes.len() == 1 => {
+                        control_on = false;
+                        c.revoke_control();
+                        let _ = ui.upgrade_in_event_loop(|app| app.set_interactive(false));
+                    }
+                    Some(AUDIO_OFF) if audio_on && bytes.len() == 2 && bytes[1] <= 1 => {
+                        audio_on = false;
+                        if !c.audio_stop.swap(true, Ordering::AcqRel) {
+                            audio_status(ui, bytes[1] != 0);
+                        }
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
+        });
+    });
+    Ok(())
+}
+
+fn display(
+    ui: &Weak<App>,
+    c: &State,
+    video: &Receiver<Vec<u8>>,
+    responses: &Sender<Vec<u8>>,
+) -> io::Result<()> {
+    let mut decoder = Decoder::new();
+    let mut stats = Stats::new();
+    loop {
+        c.check()?;
+        let Ok(bytes) = video.recv_timeout(SHORT) else {
+            continue;
+        };
+        let (codec, name) = match bytes[0] {
+            VIDEO_NV => (Codec::H264, "NVENC"),
+            VIDEO_CPU => (Codec::H264, "OpenH264"),
+            VIDEO_JPEG => (Codec::Jpeg, "JPEG"),
+            _ => return Err(invalid()),
+        };
+        if let Some(rgb) = decoder.decode(codec, &bytes[5..])? {
+            stats.update(ui, (rgb.width(), rgb.height()), name, bytes.len());
+            let (done, painted) = bounded(1);
+            ui.upgrade_in_event_loop(move |app| {
+                let previous = if app.get_stage() == 4 {
+                    let old = app.get_frame().to_rgb8();
+                    app.set_frame(slint::Image::from_rgb8(rgb));
+                    old
+                } else {
+                    None
+                };
+                let _ = done.send(previous);
+            })
+            .map_err(io::Error::other)?;
+            let start = Instant::now();
+            loop {
+                match painted.recv_timeout(SHORT) {
+                    Ok(frame) => {
+                        decoder.recycle(frame);
+                        break;
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        return Err(disconnected());
+                    }
+                    Err(_) => {
+                        c.check()?;
+                        if start.elapsed() > TIMEOUT {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                }
+            }
+        }
+        let mut reply = vec![ACK];
+        reply.extend_from_slice(&bytes[1..5]);
+        send(c, responses, reply)?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pacing_compensates_for_sleep_jitter_and_skips_stalls() {
+        let start = Instant::now();
+        let frame = Duration::from_secs_f64(1.0 / 144.0);
+        let mut due = start;
+        for i in 1..=144 {
+            due = next_capture(due, frame, due + Duration::from_micros(4500));
+            assert_eq!(due, start + i * frame);
+        }
+        let resumed = due + Duration::from_millis(300);
+        assert_eq!(next_capture(due, frame, resumed), resumed);
+        assert_eq!(next_capture(resumed, frame, resumed), resumed + frame);
+    }
+    #[test]
+    fn permissions_are_strict() {
+        assert_eq!(
+            approved(b"OK\x01\x00").unwrap(),
+            Grants {
+                control: true,
+                audio: false
+            }
+        );
+        for data in [
+            b"OK".as_slice(),
+            b"OK\x01\x02",
+            b"OK\x00\x00\x01",
+            b"ok\x00\x00",
+        ] {
+            assert!(approved(data).is_err());
+        }
+    }
+    #[test]
+    fn reject_stale_and_future_acknowledgements() {
+        let f = Flight::default();
+        assert!(f.ack(1).is_err());
+        f.sent.store(3, Ordering::Release);
+        f.ack(1).unwrap();
+        assert!(f.ack(1).is_err());
+        assert!(f.ack(3).is_err());
+        f.ack(2).unwrap();
+    }
+}

@@ -46,7 +46,7 @@ fn key(name: &str) -> io::Result<Key> {
 // extents, so scale to those extents rather than to the downsampled JPEG.
 fn pixel(value: u16, extent: i32) -> io::Result<i32> {
     if extent <= 0 {
-        return Err(io::Error::other("missing Wayland display size"));
+        return Err(io::Error::other("missing display size"));
     }
     let max = i64::from(u16::MAX);
     Ok(((i64::from(value) * i64::from(extent - 1) + max / 2) / max) as i32)
@@ -54,7 +54,21 @@ fn pixel(value: u16, extent: i32) -> io::Result<i32> {
 
 impl Controller {
     pub fn new() -> io::Result<Self> {
-        let device = Enigo::new(&Settings::default()).map_err(io::Error::other)?;
+        let settings = Settings::default();
+        #[cfg(target_os = "linux")]
+        let settings = {
+            // Enigo otherwise sends events through both backends in a
+            // Wayland session with XWayland. Never inject into a second seat.
+            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland");
+            Settings {
+                x11_display: wayland.then(|| "disabled".to_owned()),
+                wayland_display: (!wayland).then(|| "/dev/null".to_owned()),
+                linux_delay: 0,
+                ..settings
+            }
+        };
+        let device = Enigo::new(&settings).map_err(io::Error::other)?;
         let (w, h) = device.main_display().map_err(io::Error::other)?;
         pixel(0, w)?;
         pixel(0, h)?;

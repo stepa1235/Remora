@@ -1,62 +1,215 @@
+//! Two isolated clients, synthetic RGB and audio, and an in-memory input sink.
+//! Never expose a real capture or input device from this feature.
+mod peer;
 use super::*;
 use events::Event;
-static RECEIVED: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI32, Ordering},
+    },
+    time::Duration,
+};
+
+static RECEIVED: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 pub fn observe(event: Event) {
     RECEIVED.lock().unwrap().push(event);
 }
-use std::time::Duration;
+
+fn snapshot(app: &App, label: &str) {
+    if let Some(dir) = std::env::var_os("REMORA_SNAPSHOTS") {
+        let path = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        let image = app.window().take_snapshot().unwrap();
+        if label == "view" && app.get_frame().size().width == 320 {
+            // A 320 px test image must also cover the left side of a
+            // larger viewport, where the synthetic purple background is.
+            let x = image.width() / 4;
+            let y = image.height() / 2;
+            let pixel = image.as_slice()[(y * image.width() + x) as usize];
+            assert!(pixel.b > 30, "frame did not scale up to the input area");
+        }
+        image::save_buffer(
+            path.join(format!("{label}.png")),
+            image.as_bytes(),
+            image.width(),
+            image.height(),
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+}
+
+fn check_toolbar(app: &App) {
+    use slint::platform::{Key, WindowEvent};
+    let initial = app.get_tools_open();
+    for expected in [!initial, initial] {
+        app.window().dispatch_event(WindowEvent::KeyPressed {
+            text: Key::F8.into(),
+        });
+        app.window().dispatch_event(WindowEvent::KeyReleased {
+            text: Key::F8.into(),
+        });
+        assert_eq!(
+            app.get_tools_open(),
+            expected,
+            "F8 should toggle the toolbar locally"
+        );
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let control = std::env::args().any(|a| a == "--control");
+    let flag = |name: &str| std::env::args().any(|a| a == name);
+    if flag("--peer-host") || flag("--peer-viewer") {
+        return peer::run(flag("--peer-host"), flag("--nvenc"));
+    }
+    let control = flag("--control");
+    let audio = flag("--audio");
+    let early_reject = flag("--early-reject");
+    let withdraw = flag("--withdraw");
+    let reject = flag("--reject") || early_reject || withdraw;
+    let panel = if flag("--panel=1") {
+        1
+    } else if flag("--panel=2") {
+        2
+    } else {
+        0
+    };
+    let nvenc = flag("--nvenc");
+    let (profile, width) = if flag("--game") {
+        (1, 1920)
+    } else if flag("--detail") {
+        (2, 2560)
+    } else {
+        (0, 320)
+    };
+    let ip = if flag("--ipv6") { "::1" } else { "127.0.0.1" };
     let host = App::new()?;
     let viewer = App::new()?;
     for app in [&host, &viewer] {
         session::install(app);
+        app.set_hardware(nvenc);
+        app.set_system_ru(!flag("--english"));
+        app.set_panel(panel);
+        app.set_profile(profile);
+        app.set_version(env!("CARGO_PKG_VERSION").into());
+        app.set_addresses(
+            std::rc::Rc::new(slint::VecModel::from(vec![
+                "192.0.2.10".into(),
+                "2001:db8::1234".into(),
+            ]))
+            .into(),
+        );
         app.show()?;
     }
-    host.invoke_start(true, "".into());
     let h = host.as_weak();
     let v = viewer.as_weak();
-    let state = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let state = Arc::new(AtomicI32::new(0));
     std::thread::spawn(move || {
-        for t in 1..=100 {
+        for tick in 1..=200 {
             std::thread::sleep(Duration::from_millis(100));
             let (h, v, step) = (h.clone(), v.clone(), state.clone());
             if slint::invoke_from_event_loop(move || {
                 let (Some(host), Some(viewer)) = (h.upgrade(), v.upgrade()) else {
                     return;
                 };
-                if t == 4 {
-                    viewer.invoke_start(false, "127.0.0.1".into());
+                match tick {
+                    2 => {
+                        snapshot(&viewer, "home");
+                        viewer.set_page(2);
+                    }
+                    3 => {
+                        snapshot(&viewer, "settings");
+                        viewer.set_page(1);
+                    }
+                    4 => {
+                        snapshot(&viewer, "addresses");
+                        viewer.set_page(0);
+                        host.invoke_start(true, "".into());
+                    }
+                    7 => {
+                        snapshot(&host, "listen");
+                        viewer.invoke_start(false, ip.into());
+                    }
+                    _ => {}
                 }
                 let stages = (host.get_stage(), viewer.get_stage());
                 assert!(
-                    t < 100,
+                    tick < 200,
                     "timeout {stages:?} {} {}",
                     host.get_message(),
                     viewer.get_message()
                 );
-                match (step.load(std::sync::atomic::Ordering::Relaxed), stages) {
+                let set = |n| step.store(n, Ordering::Relaxed);
+                let count = audio::TEST_PACKETS.load(Ordering::Acquire);
+                match (step.load(Ordering::Relaxed), stages) {
                     (0, (2, 2)) => {
-                        assert_eq!(host.get_peer(), viewer.get_peer());
+                        assert_eq!(host.get_code(), viewer.get_code());
+                        assert_eq!(viewer.get_code().len(), 14);
+                        assert!(!host.get_grant() && !host.get_sound_grant());
                         host.set_grant(control);
-                        host.invoke_confirm();
-                        step.store(t + 5, std::sync::atomic::Ordering::Relaxed);
+                        host.set_sound_grant(audio);
+                        snapshot(&host, "confirm");
+                        if early_reject {
+                            host.invoke_stop();
+                            set(-2);
+                        } else {
+                            if withdraw {
+                                viewer.invoke_confirm();
+                            } else {
+                                host.invoke_confirm();
+                            }
+                            set(tick + 4);
+                        }
                     }
-                    (deadline, (2, 2)) if deadline > 0 && t >= deadline => {
+                    (deadline, (3, 2) | (2, 3)) if deadline > 0 && tick >= deadline => {
+                        assert_eq!(count, 0);
                         assert_eq!(viewer.get_frame().size().width, 0);
-                        viewer.invoke_confirm();
-                        step.store(-1, std::sync::atomic::Ordering::Relaxed);
+                        assert!(RECEIVED.lock().unwrap().is_empty());
+                        if reject {
+                            viewer.invoke_stop();
+                            set(-2);
+                        } else {
+                            viewer.invoke_confirm();
+                            set(-1);
+                        }
                     }
-                    (-1, (4, 4)) if viewer.get_frame().size().width == 320 => {
+                    (-1, (4, 4)) if viewer.get_frame().size().width == width => {
+                        assert_eq!(viewer.get_tools_open(), panel != 2);
+                        check_toolbar(&viewer);
                         assert_eq!(viewer.get_interactive(), control);
+                        assert_eq!(viewer.get_audio_on(), audio);
+                        assert!(
+                            viewer
+                                .get_stats()
+                                .contains(if nvenc { "NVENC" } else { "OpenH264" }),
+                            "{}",
+                            viewer.get_stats()
+                        );
                         viewer.invoke_point(0.5, 1.0);
                         viewer.invoke_button(1, true);
                         viewer.invoke_keyboard("a".into(), true);
                         viewer.invoke_wheel(-1);
                         viewer.invoke_release_input();
-                        step.store(-3, std::sync::atomic::Ordering::Relaxed);
+                        set(if profile == 0 { -3 } else { -tick - 60 });
                     }
-                    (-3, (4, 4)) if !control || !RECEIVED.lock().unwrap().is_empty() => {
+                    (deadline, (4, 4)) if deadline < -60 => {
+                        if tick % 10 == 0 {
+                            println!(
+                                "STATS sender {} | viewer {}",
+                                host.get_stats(),
+                                viewer.get_stats()
+                            );
+                        }
+                        if tick >= -deadline {
+                            set(-3);
+                        }
+                    }
+                    (-3, (4, 4))
+                        if viewer.get_stats().contains("FPS")
+                            && (!audio || count >= 3)
+                            && (!control || RECEIVED.lock().unwrap().len() >= 5) =>
+                    {
                         let received = RECEIVED.lock().unwrap();
                         if control {
                             assert_eq!(
@@ -72,15 +225,50 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             assert!(received.is_empty());
                         }
-                        println!("PASS: control={control} received={}", received.len());
+                        println!(
+                            "PASS {ip}, events={}, opus={count}, {}",
+                            received.len(),
+                            viewer.get_stats()
+                        );
+                        snapshot(&host, "sharing");
+                        snapshot(&viewer, "view");
+                        if control {
+                            host.invoke_stop_control();
+                            assert!(!host.get_interactive());
+                        }
+                        if audio {
+                            viewer.invoke_sound_action();
+                            assert!(viewer.get_muted());
+                            viewer.invoke_sound_action();
+                            assert!(!viewer.get_muted());
+                            host.invoke_sound_action();
+                        } else {
+                            assert_eq!(count, 0);
+                        }
+                        set(-4);
+                    }
+                    (-4, (4, 4)) if !viewer.get_audio_on() && !viewer.get_interactive() => {
+                        assert!(!viewer.get_audio_failed());
+                        assert!(!host.get_audio_on());
+                        viewer.invoke_keyboard("b".into(), true);
+                        viewer.invoke_point(0.7, 0.9);
+                        set(-5);
+                    }
+                    (-5, (4, 4)) => {
+                        assert_eq!(RECEIVED.lock().unwrap().len(), if control { 5 } else { 0 });
+                        assert_eq!(viewer.get_frame().size().width, width);
+                        snapshot(&viewer, "revoked");
                         host.invoke_stop();
-                        step.store(-2, std::sync::atomic::Ordering::Relaxed);
+                        set(-2);
                     }
                     (-2, (0, 0)) => {
                         assert_eq!(viewer.get_frame().size().width, 0);
-                        println!(
-                            "PASS: matching codes, approval gate, 320x180 frame, stop and clear"
-                        );
+                        assert!(!host.get_grant() && !host.get_sound_grant());
+                        if reject {
+                            assert_eq!(count, 0);
+                            assert!(RECEIVED.lock().unwrap().is_empty());
+                        }
+                        println!("PASS approval, stop, clear (reject={reject})");
                         slint::quit_event_loop().unwrap();
                     }
                     _ => {}

@@ -1,184 +1,321 @@
 use crate::{
-    App, capture,
-    events::{self, Event, Queue},
-    input::Controller,
+    App,
+    events::{Event, Queue},
+    media,
+    picture::Profile,
     wire,
 };
-use slint::{ComponentHandle, Weak};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use slint::{ComponentHandle, Model, Weak};
 use std::{
     io,
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex, mpsc},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PORT: u16 = 48952;
-#[derive(Default)]
-struct Control {
-    socket: Option<TcpStream>,
-    approved: bool,
-    grant: bool,
-    events: Queue,
-    stopped: bool,
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+const READY: &[u8] = b"ready";
+#[derive(Default, Copy, Clone, Debug, PartialEq)]
+pub struct Grants {
+    pub control: bool,
+    pub audio: bool,
 }
-impl Control {
-    fn stop(&mut self) {
-        self.stopped = true;
-        if let Some(socket) = &self.socket {
-            let _ = socket.shutdown(Shutdown::Both);
+
+#[derive(Default, Copy, Clone)]
+pub struct Options {
+    pub profile: Profile,
+    pub prefer_nvenc: bool,
+}
+
+/// New object per session. A late task from the previous peer cannot
+/// consume this session's permissions, input queue, or socket.
+pub struct State {
+    socket: Mutex<Option<TcpStream>>,
+    pub stop: AtomicBool,
+    pub audio_stop: AtomicBool,
+    pub control_stop: AtomicBool,
+    pub muted: AtomicBool,
+    user_cancelled: AtomicBool,
+    grant: Mutex<Option<Grants>>,
+    pub events: Mutex<Queue>,
+    pub wake: Receiver<()>,
+    notify: Sender<()>,
+    error: Mutex<Option<io::Error>>,
+    pub options: Options,
+}
+
+impl State {
+    pub fn new(options: Options) -> Self {
+        let (notify, wake) = bounded(1);
+        Self {
+            socket: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            audio_stop: AtomicBool::new(false),
+            control_stop: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            user_cancelled: AtomicBool::new(false),
+            grant: Mutex::new(None),
+            events: Mutex::new(Queue::default()),
+            wake,
+            notify,
+            error: Mutex::new(None),
+            options,
         }
     }
-}
-type Shared = Arc<Mutex<Control>>;
-fn check(c: &Shared) -> io::Result<()> {
-    if c.lock().unwrap().stopped {
-        Err(io::ErrorKind::Interrupted.into())
-    } else {
+
+    pub fn check(&self) -> io::Result<()> {
+        if self.stop.load(Ordering::Acquire) {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn attach(&self, s: &TcpStream) -> io::Result<()> {
+        let mut slot = self.socket.lock().unwrap();
+        self.check()?;
+        *slot = Some(s.try_clone()?);
         Ok(())
     }
-}
-fn connect(c: &Shared, address: &str, host: bool) -> io::Result<TcpStream> {
-    if !host {
-        let ip = address
-            .trim()
-            .parse::<Ipv4Addr>()
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        return TcpStream::connect_timeout(&SocketAddr::from((ip, PORT)), Duration::from_secs(5));
-    }
-    let listener = TcpListener::bind((
-        if cfg!(feature = "smoke") {
-            Ipv4Addr::LOCALHOST
-        } else {
-            Ipv4Addr::UNSPECIFIED
-        },
-        PORT,
-    ))?;
-    listener.set_nonblocking(true)?;
-    for _ in 0..1200 {
-        check(c)?;
-        match listener.accept() {
-            Ok((s, _)) => return Ok(s),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(100))
-            }
-            Err(e) => return Err(e),
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.control_stop.store(true, Ordering::Release);
+        self.audio_stop.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.shutdown(Shutdown::Both);
         }
+        let _ = self.notify.try_send(());
+    }
+
+    pub fn revoke_control(&self) {
+        self.control_stop.store(true, Ordering::Release);
+        let _ = self.notify.try_send(());
+    }
+
+    fn cancel(&self) {
+        self.user_cancelled.store(true, Ordering::Release);
+        self.shutdown();
+    }
+
+    pub fn fail(&self, e: io::Error) {
+        self.error.lock().unwrap().get_or_insert(e);
+        self.shutdown();
+    }
+
+    fn push(&self, event: Event) {
+        if self.stop.load(Ordering::Acquire) || self.control_stop.load(Ordering::Acquire) {
+            return;
+        }
+        self.events.lock().unwrap().push(event);
+        let _ = self.notify.try_send(());
+    }
+}
+
+fn endpoint(address: &str) -> io::Result<SocketAddr> {
+    let address = address.trim();
+    let ip: IpAddr = address.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+    if ip.is_multicast()
+        || ip.is_unspecified()
+        || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || (cfg!(feature = "smoke") && !ip.is_loopback())
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(SocketAddr::new(ip, PORT))
+}
+
+fn listen_v6(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    socket.set_only_v6(true)?;
+    // Match TcpListener's Unix behavior. An old accepted socket may
+    // remain in TIME_WAIT when the owner opens the next request window.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1)?;
+    socket.set_nonblocking(true)?;
+    Ok(TcpListener::from(socket))
+}
+
+fn connect(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<TcpStream> {
+    if !host {
+        return TcpStream::connect_timeout(&endpoint(address)?, Duration::from_secs(6));
+    }
+    let v4 = if cfg!(feature = "smoke") {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let v6 = if cfg!(feature = "smoke") {
+        Ipv6Addr::LOCALHOST
+    } else {
+        Ipv6Addr::UNSPECIFIED
+    };
+    let ipv4 = TcpListener::bind((v4, PORT)).and_then(|listener| {
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    });
+    let ipv6 = listen_v6(SocketAddr::from((v6, PORT)));
+    let (primary, secondary, families) = match (ipv4, ipv6) {
+        (Ok(v4), Ok(v6)) => (v4, Some(v6), "IPv4  ·  IPv6"),
+        (Ok(v4), Err(_)) => (v4, None, "IPv4"),
+        (Err(_), Ok(v6)) => (v6, None, "IPv6"),
+        (Err(e), Err(_)) => return Err(e),
+    };
+    ui.upgrade_in_event_loop(move |app| {
+        app.set_families(families.into());
+        let reachable: Vec<_> = app
+            .get_addresses()
+            .iter()
+            .filter(|s| {
+                s.parse::<IpAddr>()
+                    .is_ok_and(|ip| families.contains(if ip.is_ipv4() { "IPv4" } else { "IPv6" }))
+            })
+            .collect();
+        app.set_addresses(std::rc::Rc::new(slint::VecModel::from(reachable)).into());
+    })
+    .map_err(io::Error::other)?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(120) {
+        c.check()?;
+        for listener in std::iter::once(&primary).chain(secondary.as_ref()) {
+            match listener.accept() {
+                Ok((s, _)) => {
+                    s.set_nonblocking(false)?;
+                    return Ok(s);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        thread::sleep(Duration::from_millis(40));
     }
     Err(io::ErrorKind::TimedOut.into())
 }
 
-fn run(ui: &Weak<App>, c: &Shared, address: &str, host: bool) -> io::Result<()> {
-    let s = connect(c, address, host)?;
-    let peer = s.peer_addr()?.ip();
-    c.lock().unwrap().socket = Some(s.try_clone()?);
-    check(c)?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    s.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let (mut wire, code) = wire::handshake(s, host)?;
-    let _ = ui.upgrade_in_event_loop(move |app| {
-        app.set_peer(format!("{peer}   •   {code}").into());
-        app.set_stage(2);
-    });
-    for _ in 0..600 {
-        check(c)?;
-        if c.lock().unwrap().approved {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    if !c.lock().unwrap().approved {
-        return Err(io::ErrorKind::TimedOut.into());
-    }
-    check(c)?;
-    let socket = c.lock().unwrap().socket.as_ref().unwrap().try_clone()?;
-    socket.set_read_timeout(Some(Duration::from_secs(65)))?;
-    let mut controller = None;
-    let interactive = if host {
-        if wire.recv()? != b"confirmed" {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        check(c)?;
-        let grant = c.lock().unwrap().grant;
-        if grant && !cfg!(feature = "smoke") {
-            controller = Controller::new()
-                .map_err(|e| eprintln!("Input unavailable: {e}"))
-                .ok();
-        }
-        let allowed = grant && (controller.is_some() || cfg!(feature = "smoke"));
-        wire.send(if allowed { b"control" } else { b"confirmed" })?;
-        allowed
-    } else {
-        wire.send(b"confirmed")?;
-        match wire.recv()?.as_slice() {
-            b"confirmed" => false,
-            b"control" => true,
-            _ => return Err(io::ErrorKind::InvalidData.into()),
-        }
-    };
+fn run(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<()> {
+    let socket = connect(ui, c, address, host)?;
+    let peer = socket.peer_addr()?.ip();
+    c.attach(&socket)?;
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let _ = ui.upgrade_in_event_loop(move |app| {
-        app.set_interactive(interactive);
-        app.set_stage(4);
-    });
+    socket.set_write_timeout(Some(Duration::from_secs(6)))?;
+    let (mut wire, code) = wire::handshake(socket.try_clone()?, host)?;
+    c.check()?;
+    ui.upgrade_in_event_loop(move |app| {
+        app.set_peer(peer.to_string().into());
+        app.set_code(code.into());
+        app.set_stage(2);
+    })
+    .map_err(io::Error::other)?;
+    let grants = wait_for_approval(&socket, &mut wire, c, host, APPROVAL_TIMEOUT)?;
+    media::run(ui, c, socket, wire, host, grants)
+}
+
+// Keep checking for disconnects during the comparison, including when a
+// viewer has already confirmed but the owner has not. No capture, input
+// device or audio device is opened until both confirmations are present.
+fn wait_for_approval(
+    socket: &TcpStream,
+    wire: &mut wire::Wire,
+    c: &State,
+    host: bool,
+    timeout: Duration,
+) -> io::Result<Grants> {
+    let deadline = Instant::now() + timeout;
+    let poll = Duration::from_millis(40);
+    socket.set_read_timeout(Some(poll))?;
+    let mut viewer_ready = false;
     loop {
-        check(c)?;
-        if host {
-            let frame = if cfg!(feature = "smoke") {
-                let mut buf = Vec::new();
-                image::codecs::jpeg::JpegEncoder::new(&mut buf)
-                    .encode_image(&image::RgbImage::from_pixel(
-                        320,
-                        180,
-                        image::Rgb([136, 85, 246]),
-                    ))
-                    .unwrap();
-                buf
-            } else {
-                capture::frame()?
-            };
-            check(c)?;
-            wire.send(&frame)?;
-            let reply = wire.recv()?;
-            if interactive {
-                for event in events::parse(&reply)? {
-                    check(c)?;
-                    if let Some(device) = controller.as_mut() {
-                        device.apply(&event)?;
-                    }
-                    #[cfg(feature = "smoke")]
-                    crate::smoke::observe(event);
+        c.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let grants = *c.grant.lock().unwrap();
+        if let Some(grants) = grants
+            && (!host || viewer_ready)
+        {
+            socket.set_read_timeout(Some(remaining))?;
+            if !host {
+                wire.send(READY)?;
+            }
+            return Ok(grants);
+        }
+        match socket.peek(&mut [0u8; 1]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) if host && !viewer_ready => {
+                socket.set_read_timeout(Some(remaining.min(Duration::from_secs(5))))?;
+                if wire.recv_limited(READY.len())? != READY {
+                    return Err(io::ErrorKind::InvalidData.into());
                 }
-            } else if reply != b"next" {
-                return Err(io::ErrorKind::InvalidData.into());
+                viewer_ready = true;
+                socket.set_read_timeout(Some(poll))?;
             }
-            thread::sleep(Duration::from_millis(80));
-        } else {
-            let rgb = capture::decode(&wire.recv()?)?;
-            let (tx, rx) = mpsc::channel();
-            let _ = ui.upgrade_in_event_loop(move |app| {
-                let buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
-                    rgb.as_raw(),
-                    rgb.width(),
-                    rgb.height(),
-                );
-                app.set_frame(slint::Image::from_rgb8(buf));
-                let _ = tx.send(());
-            });
-            rx.recv_timeout(Duration::from_secs(5))
-                .map_err(|_| io::ErrorKind::TimedOut)?;
-            if interactive {
-                let batch = c.lock().unwrap().events.take();
-                wire.send(&batch)?;
-            } else {
-                wire.send(b"next")?;
-            }
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => return Err(e),
         }
     }
 }
 
+fn error_text(ru: bool, kind: io::ErrorKind) -> &'static str {
+    let text = match kind {
+        io::ErrorKind::InvalidInput => (
+            "Проверьте IP-адрес и параметры сеанса.",
+            "Check the IP address and session options.",
+        ),
+        io::ErrorKind::AddrInUse => (
+            "Порт 48952 занят другим приложением.",
+            "Another application is using port 48952.",
+        ),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+            ("Время ожидания истекло.", "The request timed out.")
+        }
+        io::ErrorKind::ConnectionRefused => (
+            "Проверьте, что собеседник принимает запросы.",
+            "Make sure the other device is listening.",
+        ),
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::BrokenPipe => (
+            "Собеседник завершил сеанс или отклонил запрос.",
+            "The other device ended or declined the session.",
+        ),
+        io::ErrorKind::PermissionDenied => (
+            "Система отклонила запрос доступа.",
+            "The system denied access.",
+        ),
+        io::ErrorKind::Unsupported => (
+            "Захват недоступен. Проверьте конфигурацию мониторов.",
+            "Capture unavailable. Check your display setup.",
+        ),
+        io::ErrorKind::InvalidData => (
+            "Несовместимые данные. Обновите Remora на обоих устройствах.",
+            "Incompatible data. Update both devices.",
+        ),
+        _ => (
+            "Не удалось продолжить сеанс.",
+            "The session could not continue.",
+        ),
+    };
+    if ru { text.0 } else { text.1 }
+}
+
 pub fn install(ui: &App) {
-    let current = Arc::new(Mutex::new(Shared::default()));
+    let current = Arc::new(Mutex::new(Arc::new(State::new(Options::default()))));
+    let quitting = Arc::new(AtomicBool::new(false));
+    let pending_quit = quitting.clone();
     let start = current.clone();
     let weak = ui.as_weak();
     ui.on_start(move |host, address| {
@@ -186,36 +323,60 @@ pub fn install(ui: &App) {
         if app.get_stage() != 0 {
             return;
         }
-        let c = Shared::default();
+        if !host && endpoint(&address).is_err() {
+            app.set_message(error_text(app.get_ru(), io::ErrorKind::InvalidInput).into());
+            return;
+        }
+        let c = Arc::new(State::new(Options {
+            profile: Profile::from_index(app.get_profile()),
+            prefer_nvenc: app.get_hardware(),
+        }));
         *start.lock().unwrap() = c.clone();
         app.set_host(host);
+        app.set_families("".into());
         app.set_grant(false);
+        app.set_sound_grant(false);
         app.set_interactive(false);
+        app.set_audio_on(false);
+        app.set_muted(false);
         app.set_message("".into());
+        app.set_stats("".into());
+        app.set_audio_failed(false);
         app.set_stage(1);
         let ui = weak.clone();
+        let pending_quit = pending_quit.clone();
         thread::spawn(move || {
             let result = run(&ui, &c, &address, host);
-            let stopped = c.lock().unwrap().stopped;
-            c.lock().unwrap().stop();
+            c.shutdown();
+            let error = c.error.lock().unwrap().take().or_else(|| result.err());
+            let cancelled = c.user_cancelled.load(Ordering::Acquire);
             let _ = ui.upgrade_in_event_loop(move |app| {
                 app.set_interactive(false);
                 app.set_grant(false);
+                app.set_sound_grant(false);
+                app.set_audio_on(false);
+                if app.get_expanded() {
+                    app.window().set_fullscreen(false);
+                    app.set_expanded(false);
+                }
                 app.set_stage(0);
                 app.set_frame(Default::default());
                 app.set_peer("".into());
-                if !stopped && let Err(e) = result {
-                    let msg = match e.kind() {
-                        io::ErrorKind::InvalidInput => {
-                            ("Введите IPv4-адрес", "Enter an IPv4 address")
-                        }
-                        io::ErrorKind::AddrInUse => ("Порт 48952 занят", "Port 48952 is busy"),
-                        io::ErrorKind::TimedOut => ("Время ожидания истекло", "Timed out"),
-                        _ => ("Сеанс прерван", "Session interrupted"),
-                    };
-                    app.set_message(
-                        format!("{} • {e}", if app.get_ru() { msg.0 } else { msg.1 }).into(),
-                    );
+                app.set_code("".into());
+                if pending_quit.load(Ordering::Acquire) {
+                    let _ = slint::quit_event_loop();
+                    return;
+                }
+                if !cancelled && let Some(e) = error {
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    ) {
+                        eprintln!("Session ended: {e}");
+                    }
+                    app.set_message(error_text(app.get_ru(), e.kind()).into());
                 }
             });
         });
@@ -223,11 +384,60 @@ pub fn install(ui: &App) {
     let approval = current.clone();
     let weak = ui.as_weak();
     ui.on_confirm(move || {
-        if let Some(app) = weak.upgrade() {
+        if let Some(app) = weak.upgrade()
+            && app.get_stage() == 2
+        {
             let slot = approval.lock().unwrap();
-            let mut session = slot.lock().unwrap();
-            session.grant = app.get_host() && app.get_grant();
-            session.approved = true;
+            let mut decision = slot.grant.lock().unwrap();
+            if decision.is_none() && slot.check().is_ok() {
+                *decision = Some(Grants {
+                    control: app.get_host() && app.get_grant(),
+                    audio: app.get_host() && app.get_sound_grant(),
+                });
+                app.set_stage(3);
+            }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_fullscreen(move || {
+        if let Some(app) = weak.upgrade()
+            && app.get_stage() == 4
+            && !app.get_host()
+        {
+            let expanded = !app.get_expanded();
+            app.window().set_fullscreen(expanded);
+            app.set_expanded(expanded);
+        }
+    });
+    let weak = ui.as_weak();
+    let control = current.clone();
+    ui.on_stop_control(move || {
+        if let Some(app) = weak.upgrade()
+            && app.get_stage() == 4
+            && app.get_host()
+            && app.get_interactive()
+        {
+            control.lock().unwrap().revoke_control();
+            app.set_interactive(false);
+            app.set_grant(false);
+        }
+    });
+    let weak = ui.as_weak();
+    let sound = current.clone();
+    ui.on_sound_action(move || {
+        let slot = sound.lock().unwrap();
+        if let Some(app) = weak.upgrade()
+            && app.get_stage() == 4
+            && app.get_audio_on()
+        {
+            if app.get_host() {
+                slot.audio_stop.store(true, Ordering::Release);
+                app.set_audio_on(false);
+            } else {
+                let muted = !app.get_muted();
+                slot.muted.store(muted, Ordering::Release);
+                app.set_muted(muted);
+            }
         }
     });
     let target = current.clone();
@@ -238,7 +448,7 @@ pub fn install(ui: &App) {
             && !app.get_host()
             && app.get_interactive()
         {
-            target.lock().unwrap().lock().unwrap().events.push(event);
+            target.lock().unwrap().push(event);
         }
     });
     let q = queue.clone();
@@ -254,13 +464,69 @@ pub fn install(ui: &App) {
     ui.on_wheel(move |dy| q(Event::Scroll(dy as i8)));
     ui.on_release_input(move || queue(Event::Release));
     let cancel = current.clone();
-    ui.on_stop(move || cancel.lock().unwrap().lock().unwrap().stop());
-    let tray = ui.get_has_tray();
-    ui.window().on_close_requested(move || {
-        current.lock().unwrap().lock().unwrap().stop();
-        if !tray {
+    ui.on_stop(move || cancel.lock().unwrap().cancel());
+    let weak = ui.as_weak();
+    ui.on_exit_app(move || {
+        if let Some(app) = weak.upgrade()
+            && app.get_stage() != 0
+        {
+            quitting.store(true, Ordering::Release);
+            app.invoke_stop();
+        } else {
             let _ = slint::quit_event_loop();
         }
+    });
+    let tray = ui.get_has_tray();
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if !tray && let Some(app) = weak.upgrade() {
+            app.invoke_exit_app();
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
+        current.lock().unwrap().cancel();
         slint::CloseRequestResponse::HideWindow
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn addresses_are_numeric_unicast_only() {
+        for value in [
+            "",
+            "http://example.org",
+            "10.0.0.1:123",
+            "0.0.0.0",
+            "ff02::1",
+            "255.255.255.255",
+            "224.1.1.1",
+        ] {
+            assert!(endpoint(value).is_err());
+        }
+        assert!(endpoint(" ::1 ").unwrap().is_ipv6());
+        assert_eq!(endpoint("127.0.0.1").unwrap().port(), PORT);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn ipv6_listener_reopens_after_a_session() {
+        let listener = listen_v6(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = TcpStream::connect(addr).unwrap();
+        let stream = listener.accept().unwrap().0;
+        drop(listener);
+        drop(stream);
+        drop(peer);
+        assert!(listen_v6(addr).is_ok());
+    }
+    #[test]
+    fn cancelled_state_cannot_attach_or_enqueue() {
+        let c = State::new(Options::default());
+        c.cancel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(c.attach(&stream).is_err());
+        c.push(Event::Button(1, true));
+        assert_eq!(c.events.lock().unwrap().take(), b"[]");
+    }
 }

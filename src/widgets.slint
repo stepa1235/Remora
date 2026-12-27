@@ -1,0 +1,49 @@
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> centered;
+    out property <bool> hovered: area.has-hover;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <image> symbol;
+    in property <bool> has-icon: symbol.width > 0;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.pressed(); }
+    animate background { duration: 110ms; }
+    callback pressed();
+    height: 40px;
+    border-radius: 8px;
+    background: danger ? (area.has-hover ? #5c292f : #3b2027) :
+        primary ? (area.pressed ? #6d38ce : area.has-hover ? #925ef4 : #7944df) :
+        selected ? #2b2043 : area.has-hover ? #222229 : transparent;
+    if has-icon : Image {
+        x: 13px;
+        height: 18px;
+        width: 18px;
+        source: root.symbol;
+        colorize: root.selected ? #c4a8ff : #a6a7b3;
+    }
+    Text {
+        x: root.has-icon ? 42px : (root.primary || root.danger || root.centered) ? 0px : 14px;
+        width: parent.width - self.x;
+        horizontal-alignment: root.primary || root.danger || root.centered ? center : left;
+        vertical-alignment: center;
+        text: root.label;
+        color: root.danger ? #ffb1b8 : root.primary ? white : root.selected ? #c4a8ff : #b6b6c4;
+        font-size: 15px;
+        font-weight: 550;
+    }
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.pressed(); } }
+}
+export component Body inherits Text {
+    font-size: 14px;
+    color: #aaaab6;
+    wrap: word-wrap;
+    vertical-alignment: center;
+}
+export component Heading inherits Body {
+    font-size: 21px;
+    font-weight: 650;
+    color: #f5f4fb;
+}

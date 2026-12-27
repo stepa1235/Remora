@@ -1,0 +1,180 @@
+import { Action, Body } from "widgets.slint";
+
+// The video and the pointer share one aspect-preserving rectangle, including
+// when a low-resolution stream is enlarged to cover a bigger window.
+export component Viewer inherits Rectangle {
+    in property <bool> ru;
+    in property <image> frame;
+    in property <string> stats;
+    in property <int> panel;
+    in-out property <bool> tools-open;
+    in property <bool> expanded;
+    in property <bool> interactive;
+    in property <bool> audio-on;
+    in property <bool> audio-failed;
+    in property <bool> muted;
+    callback fullscreen();
+    callback stop();
+    callback sound-action();
+    callback point(float, float);
+    callback button(int, bool);
+    callback wheel(int);
+    callback keyboard(string, bool);
+    callback release-input();
+
+    background: #07070b;
+    private property <float> ratio: max(1,frame.width) / max(1,frame.height);
+    private property <bool> active;
+    private property <length> drag-x;
+    private property <length> drag-y;
+
+    init => { keys.focus(); }
+    function release() {
+        if (root.active) { root.release-input(); }
+        root.active = false;
+    }
+    function show-tools() {
+        root.release();
+        root.tools-open = true;
+        keys.focus();
+    }
+    changed interactive => { if (!interactive) { root.release(); } }
+
+    keys := FocusScope {
+        width: root.width;
+        height: root.height;
+        changed has-focus => { if (!self.has-focus) { root.release(); } }
+        key-pressed(ev) => {
+            if ev.text == Key.F8 {
+                if !ev.repeat {
+                    if root.tools-open { root.tools-open = false; } else { root.show-tools(); }
+                }
+                return accept;
+            }
+            if root.interactive && root.active { root.keyboard(ev.text,true); }
+            return accept;
+        }
+        key-released(ev) => {
+            if root.interactive && root.active && ev.text != Key.F8 { root.keyboard(ev.text,false); }
+            return accept;
+        }
+        if root.frame.width > 0 : Rectangle {
+            width: min(root.width, root.height * root.ratio);
+            height: min(root.height, root.width / root.ratio);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            Image { width: parent.width; height: parent.height; source: root.frame; image-fit: fill; }
+            TouchArea {
+                moved => { if (root.interactive && root.active) { root.point(self.mouse-x/self.width,self.mouse-y/self.height); } }
+                pointer-event(ev) => {
+                    if ev.kind == PointerEventKind.down {
+                        keys.focus();
+                        root.active = root.interactive;
+                    }
+                    if root.interactive && root.active && (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up) {
+                        root.point(self.mouse-x/self.width,self.mouse-y/self.height);
+                        root.button(ev.button == PointerEventButton.left ? 1 : ev.button == PointerEventButton.right ? 2 : ev.button == PointerEventButton.middle ? 3 : 0, ev.kind == PointerEventKind.down);
+                    }
+                    if ev.kind == PointerEventKind.cancel { root.release(); }
+                }
+                scroll-event(ev) => {
+                    if root.interactive && root.active && ev.delta-y != 0px { root.wheel(ev.delta-y > 0px ? -1 : 1); }
+                    return accept;
+                }
+            }
+        }
+    }
+
+    if root.frame.width == 0 : Body {
+        horizontal-alignment: center;
+        text: root.ru ? "Подготовка видео…" : "Preparing video…";
+    }
+    if !root.tools-open : Rectangle {
+        width: 96px;
+        height: 23px;
+        x: (root.width - self.width) / 2;
+        y: 0;
+        background: tab.has-hover ? #3a2a57 : #1d1b25ed;
+        border-bottom-left-radius: 9px;
+        border-bottom-right-radius: 9px;
+        Text { text: "F8   ⌄"; color: #cec1eb; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; }
+        tab := TouchArea {
+            mouse-cursor: pointer;
+            changed has-hover => {
+                if self.has-hover && root.panel == 0 { root.show-tools(); }
+            }
+            clicked => { root.show-tools(); }
+        }
+    }
+    if root.tools-open : bar := Rectangle {
+        width: min(700px, root.width - 24px);
+        height: 82px;
+        x: clamp((root.width - self.width) / 2 + root.drag-x, 6px, root.width - self.width - 6px);
+        y: clamp(12px + root.drag-y, 6px, root.height - self.height - 6px);
+        background: #19191ffb;
+        border-radius: 14px;
+        border-width: 1px;
+        border-color: #3c374c;
+        drop-shadow-color: #00000050;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 4px;
+
+        cover := TouchArea { pointer-event(ev) => { if ev.kind == PointerEventKind.down {root.release();} } }
+        VerticalLayout {
+            padding: 9px;
+            spacing: 5px;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 10px;
+                height: 20px;
+                if root.panel == 1 : Body { text: "⠿"; width: 16px; color: #d3baff; }
+                Image {width: 18px; source: @image-url("../assets/remora.svg"); image-fit: contain;}
+                Body { text: root.stats; color: #d9c9ff; font-size: 13px; horizontal-stretch: 1; }
+                Body { font-size: 13px; color: root.active ? #a9e3cb : #c2bfd0;
+                    text: !root.interactive ? (root.ru ? "Только просмотр" : "View only") :
+                          root.active ? (root.ru ? "Управление" : "In control") :
+                          (root.ru ? "Клик для ввода" : "Click to control");
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Action {
+                    centered: true; selected: true;
+                    label: root.expanded ? (root.ru ? "В окно" : "Windowed") : (root.ru ? "На весь экран" : "Full screen");
+                    pressed => { root.release(); root.fullscreen(); }
+                }
+                if root.audio-on : Action {
+                    centered: true; selected: true;
+                    label: root.muted ? (root.ru ? "Включить звук" : "Unmute") : (root.ru ? "Без звука" : "Mute");
+                    pressed => { root.release(); root.sound-action(); }
+                }
+                Action { centered: true; label: root.ru ? "Скрыть  F8" : "Hide  F8"; pressed => { root.tools-open = false; keys.focus(); } }
+                Action { danger: true; label: root.ru ? "Остановить" : "Stop"; pressed => { root.stop(); } }
+            }
+        }
+        drag := TouchArea {
+            height: 32px;
+            y: 0;
+            mouse-cursor: root.panel == 1 ? move : default;
+            pointer-event(ev) => { if ev.kind == PointerEventKind.down { root.release(); } }
+            moved => {
+                if root.panel == 1 && self.pressed {
+                    root.drag-x = clamp(bar.x + self.mouse-x - self.pressed-x, 6px, root.width - bar.width - 6px) - (root.width - bar.width) / 2;
+                    root.drag-y = clamp(bar.y + self.mouse-y - self.pressed-y, 6px, root.height - bar.height - 6px) - 12px;
+                }
+            }
+        }
+        Timer {
+            running: root.panel == 0 && !cover.has-hover && !drag.has-hover;
+            interval: 3s;
+            triggered => { root.tools-open = false; }
+        }
+    }
+    if root.audio-failed : Rectangle {
+        height: 32px; width: min(400px,root.width);
+        x: (root.width - self.width) / 2; y: root.height - self.height - 10px;
+        border-radius: 8px; background: #17171ced;
+        Body { text: root.ru ? "Системный звук недоступен" : "System audio unavailable"; color: #ffb47a; horizontal-alignment: center; }
+    }
+}

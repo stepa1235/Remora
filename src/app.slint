@@ -1,53 +1,54 @@
-import { LineEdit, ComboBox, CheckBox } from "std-widgets.slint";
+import { LineEdit, ComboBox, CheckBox, Palette, ScrollView } from "std-widgets.slint";
 
-component Action inherits Rectangle {
-    in property <string> label;
-    in property <bool> selected;
-    in property <bool> primary;
-    callback pressed();
-    height: 40px;
-    border-radius: 8px;
-    background: primary ? (area.has-hover ? #996af7 : #804ae8) : selected ? #2b2043 : area.has-hover ? #222229 : transparent;
-    Text {
-        x: root.primary ? 0px : 14px;
-        width: parent.width - self.x;
-        horizontal-alignment: root.primary ? center : left;
-        vertical-alignment: center;
-        text: root.label;
-        color: root.primary ? white : root.selected ? #c4a8ff : #b6b6c4;
-        font-size: 15px;
-        font-weight: 550;
-    }
-    area := TouchArea { mouse-cursor: pointer; clicked => { root.pressed(); } }
-}
-component Body inherits Text {
-    font-size: 14px;
-    color: #aaaab6;
-    wrap: word-wrap;
-    vertical-alignment: center;
-}
-component Heading inherits Body {
-    font-size: 21px;
-    font-weight: 650;
-    color: #f5f4fb;
-}
+import { Action, Body, Heading } from "widgets.slint";
+import { Viewer } from "viewer.slint";
+
 export component App inherits Window {
+    init => { Palette.color-scheme = ColorScheme.dark; }
     title: "Remora";
     icon: @image-url("../assets/remora.svg");
     background: #111116;
-    min-width: 720px;
-    min-height: 460px;
-    preferred-width: 790px;
-    preferred-height: 480px;
+    min-width: 760px;
+    min-height: 502px;
+    preferred-width: 880px;
+    preferred-height: 556px;
     in property <bool> system-ru;
     in-out property <int> language;
     in-out property <int> panel;
+    in-out property <bool> tools-open;
+    in property <string> families;
+    private property <int> remaining;
+    Timer {
+        running: root.remaining > 0 && ((root.stage == 1 && root.host) || root.stage == 2 || root.stage == 3);
+        interval: 1s;
+        triggered => { root.remaining -= 1; }
+    }
+    changed stage => {
+        if stage == 1 { root.remaining = 120; }
+        if stage == 2 { root.remaining = 60; }
+        if stage == 4 { root.tools-open = root.panel != 2; }
+    }
     in-out property <bool> startup;
     in property <bool> has-tray;
-    in property <bool> linux;
     in-out property <bool> failed;
     out property <bool> ru: language == 1 || (language == 0 && system-ru);
-    private property <int> page: 0;
+    in-out property <int> page: 0;
+    in-out property <int> profile;
+    in-out property <bool> hardware: true;
+    in-out property <bool> sound-grant;
+    in property <bool> audio-on;
+    in property <bool> audio-failed;
+    in property <bool> muted;
+    in property <string> stats;
+    in property <string> code;
+    in property <string> version;
+    in property <[string]> addresses;
+    callback refresh();
+    callback sound-action();
+    callback stop-control();
+    callback fullscreen();
+    in property <bool> expanded;
+    private property <string> profile-text: profile == 1 ? "1080p  ·  144 FPS" : profile == 2 ? "1440p  ·  60 FPS" : profile == 3 ? "720p  ·  30 FPS" : "1080p  ·  60 FPS";
     in-out property <int> stage;
     in property <bool> host;
     in property <string> message;
@@ -77,7 +78,7 @@ export component App inherits Window {
     if stage == 0 : HorizontalLayout {
         spacing: 1px;
         Rectangle {
-            width: 194px;
+            width: 202px;
             background: #15151b;
             VerticalLayout {
                 padding: 12px;
@@ -89,108 +90,167 @@ export component App inherits Window {
                     Image { width: 35px; source: @image-url("../assets/remora.svg"); image-fit: contain; }
                     Heading { text: "Remora"; }
                 }
-                Action { label: ru ? "Подключение" : "Connect"; selected: page == 0; pressed => { page = 0; } }
-                Action { label: ru ? "Устройства" : "Devices"; selected: page == 1; pressed => { page = 1; } }
-                Action { label: ru ? "Настройки" : "Settings"; selected: page == 2; pressed => { page = 2; } }
+                Action { symbol: @image-url("../assets/connect.svg"); label: ru ? "Подключение" : "Connect"; selected: page == 0; pressed => { page = 0; } }
+                Action { symbol: @image-url("../assets/devices.svg"); label: ru ? "Устройства" : "Devices"; selected: page == 1; pressed => { root.refresh(); page = 1; } }
+                Action { symbol: @image-url("../assets/settings.svg"); label: ru ? "Настройки" : "Settings"; selected: page == 2; pressed => { page = 2; } }
                 Rectangle { vertical-stretch: 1; }
-                Body { width: 140px; x: 14px; text: ru ? "●  Локальный режим" : "●  Local mode"; }
-                Action { label: ru ? "Выйти" : "Quit"; pressed => { root.exit-app(); } }
+                Body { width: 148px; x: 14px; color: #858594; text: "Remora  " + root.version; }
+                Action { symbol: @image-url("../assets/exit.svg"); label: ru ? "Выйти" : "Quit"; pressed => { root.exit-app(); } }
             }
         }
         Rectangle {
             if page == 0 : VerticalLayout {
                 padding: 34px;
-                spacing: 15px;
-                Heading { text: ru ? "Прямое соединение" : "Direct connection"; }
-                Body { text: ru ? "Подключение по IPv4 • TCP 48952" : "Direct IPv4 • TCP 48952"; }
+                spacing: 14px;
+                Heading { text: ru ? "Подключиться" : "Connect"; font-size: 24px; }
+                Body { text: ru ? "Введите IPv4 или IPv6 удалённого компьютера." : "Enter the other computer’s IPv4 or IPv6 address."; }
                 HorizontalLayout {
-                    height: 44px;
-                    spacing: 8px;
+                    height: 42px;
+                    spacing: 10px;
                     address := LineEdit { placeholder-text: "192.168.1.10"; accepted => { root.start(false,self.text); } }
-                    Action { label: ru ? "Подключиться" : "Connect"; width: 154px; primary: true; pressed => { root.start(false,address.text); } }
+                    Action { label: ru ? "Подключиться" : "Connect"; width: 156px; primary: true; pressed => { root.start(false,address.text); } }
                 }
-                Body { color: #efab97; text: root.message; }
+                if root.message != "" : Body { color: #ffadaa; text: root.message; }
+                Rectangle { height: 14px; }
                 Rectangle { height: 1px; background: #303038; }
+                Rectangle { height: 8px; }
                 Heading { text: ru ? "Показать свой экран" : "Share your screen"; }
-                Body { text: ru ? "Запросы принимаются две минуты. Показ начнётся только после сверки кода и подтверждения." : "Listen for two minutes. Sharing starts only after code verification and approval."; }
-                if linux : Action { label: ru ? "Принимать запросы" : "Listen for requests"; primary: true; pressed => { root.start(true,""); } }
+                Body { text: ru ? "Включите приём запросов на две минуты. Экран будет виден только после сверки кода и вашего подтверждения." : "Listen for two minutes. Sharing starts only after you verify the code and approve the connection."; }
+                HorizontalLayout {
+                    height: 42px;
+                    spacing: 8px;
+                    Action { primary: true; width: 214px; label: ru ? "Принимать запросы" : "Listen for requests"; pressed => { root.refresh(); root.start(true,""); } }
+                    Action { label: ru ? "Мои адреса" : "My addresses"; pressed => { root.refresh(); page = 1; } }
+                }
                 Rectangle { vertical-stretch: 1; }
+                Body { text: "P2P   ·   TCP 48952   ·   " + root.profile-text; color: #908b9f; font-size: 13px; }
             }
             if page == 1 : VerticalLayout {
                 padding: 34px;
-                spacing: 16px;
-                Heading { text: ru ? "Устройства" : "Devices"; }
-                Body { text: ru ? "Список устройств появится после подключения сервиса аккаунтов." : "Devices will appear once the account service is available."; }
-                Rectangle { vertical-stretch: 1; }
+                spacing: 14px;
+                Heading { text: ru ? "Этот компьютер" : "This computer"; }
+                Body { text: ru ? "Передайте собеседнику один из доступных ему адресов. Нажмите на адрес, чтобы выделить его." : "Share an address the other person can reach. Click an address to select it."; }
+                ScrollView {
+                    VerticalLayout {
+                        spacing: 8px;
+                        for ip in root.addresses : LineEdit {
+                            text: ip; read-only: true;
+                            changed has-focus => { if self.has-focus {self.select-all();} }
+                        }
+                        if root.addresses.length == 0 : Body { text: ru ? "Нет адресов для подключения" : "No available addresses"; }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+                Action { selected: true; label: ru ? "Обновить адреса" : "Refresh addresses"; pressed => {root.refresh();} }
             }
             if page == 2 : VerticalLayout {
-                padding: 34px;
-                spacing: 12px;
+                padding: 30px;
+                spacing: 10px;
                 Heading { text: ru ? "Настройки" : "Settings"; }
+                Body { text: ru ? "Профиль показа экрана" : "Sharing profile"; }
+                ComboBox {
+                    model: [ru ? "Баланс  ·  1080p 60 FPS" : "Balanced  ·  1080p 60 FPS",
+                            ru ? "Игры  ·  1080p 144 FPS" : "Games  ·  1080p 144 FPS",
+                            ru ? "Детали  ·  1440p 60 FPS" : "Detail  ·  1440p 60 FPS",
+                            ru ? "Экономия  ·  720p 30 FPS" : "Economy  ·  720p 30 FPS"];
+                    current-index <=> root.profile; selected(value) => { root.save(); }
+                }
+                CheckBox { text: ru ? "Использовать NVIDIA NVENC, если доступно" : "Prefer NVIDIA NVENC when available"; checked <=> root.hardware; toggled => {root.save();} }
+                Body { font-size: 13px; text: ru ? "Профиль задаёт пределы разрешения и частоты кадров. Если NVENC недоступен, используется процессор." : "Profiles set upper limits. CPU encoding is used if NVENC is unavailable."; }
+                Rectangle {height: 1px; background: #303038;}
+                Body { text: ru ? "Панель сеанса" : "Session toolbar"; }
+                ComboBox {
+                    model: [ru ? "Скрывать автоматически" : "Auto-hide", ru ? "Плавающая" : "Floating", ru ? "По клавише F8" : "Show with F8"];
+                    current-index <=> root.panel; selected(value) => { root.save(); }
+                }
                 Body { text: ru ? "Язык интерфейса" : "Interface language"; }
                 ComboBox { model: [ru ? "Системный" : "System", "Русский", "English"]; current-index <=> root.language; selected(value) => { root.save(); } }
-                Body { text: ru ? "Панель будущего сеанса" : "Session toolbar preference"; }
-                ComboBox { model: [ru ? "Скрывать автоматически" : "Auto-hide", ru ? "Плавающая" : "Floating", ru ? "По горячей клавише" : "Keyboard shortcut"]; current-index <=> root.panel; selected(value) => { root.save(); } }
-                if linux : CheckBox { text: ru ? "Запускать при входе в систему" : "Launch at login"; checked <=> root.startup; toggled => { root.toggle-startup(self.checked); } }
-                Body { text: has-tray ? (ru ? "При закрытии окно сворачивается в трей." : "Closing the window minimizes to tray.") : (ru ? "Трей недоступен. Закрытие завершит приложение." : "Tray unavailable. Closing quits the app."); }
+                CheckBox { text: ru ? "Запускать при входе в систему" : "Launch at login"; checked <=> root.startup; toggled => { root.toggle-startup(self.checked); } }
+                Body { text: has-tray ? (ru ? "При закрытии сеанс завершится, а окно свернётся в трей." : "Closing the window ends the session and minimizes to tray.") : (ru ? "Трей недоступен. Закрытие завершит приложение." : "Tray unavailable. Closing quits the app."); }
                 if failed : Body { color: #ff9988; text: ru ? "Не удалось сохранить настройки" : "Could not save preferences"; }
                 Rectangle { vertical-stretch: 1; }
-                Body { text: "Remora  0.3.0"; }
             }
         }
     }
 
-    if stage > 0 : VerticalLayout {
-        padding: 22px;
-        spacing: 14px;
-        Heading { text: stage == 1 ? (host ? (ru ? "Ожидание запроса • TCP 48952" : "Listening • TCP 48952") : (ru ? "Подключение…" : "Connecting…")) : stage == 2 ? (ru ? "Сверьте код по голосовой связи" : "Compare the code over a voice call") : stage == 3 ? (ru ? "Ждём подтверждения" : "Waiting for approval") : host ? (ru ? "● Идёт показ всех экранов" : "● Sharing all screens") : (ru ? "Просмотр экрана" : "Viewing screen"); }
-        if stage > 1 : Heading { text: root.peer; color: #bd9fff; }
-        if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит все мониторы и курсор. Если код отличается, отклоните запрос." : "Your peer will see all displays and the cursor. Reject mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
+    if stage == 4 && !host : Viewer {
+        ru: root.ru;
+        frame: root.frame;
+        stats: root.stats;
+        panel: root.panel;
+        tools-open <=> root.tools-open;
+        expanded: root.expanded;
+        interactive: root.interactive;
+        audio-on: root.audio-on;
+        audio-failed: root.audio-failed;
+        muted: root.muted;
+        fullscreen => { root.fullscreen(); }
+        stop => { root.stop(); }
+        sound-action => { root.sound-action(); }
+        point(x,y) => { root.point(x,y); }
+        button(b,d) => { root.button(b,d); }
+        wheel(delta) => { root.wheel(delta); }
+        keyboard(k,d) => { root.keyboard(root.key-name(k),d); }
+        release-input => { root.release-input(); }
+    }
+
+    if stage > 0 && (stage != 4 || host) : VerticalLayout {
+        padding: 32px;
+        spacing: 12px;
+        Heading {
+            text: stage == 1 ? (host ? (ru ? "Ожидание запроса" : "Listening for requests") : (ru ? "Подключение…" : "Connecting…")) :
+                  stage == 2 ? (ru ? "Сверьте код по голосовой связи" : "Compare the code over a voice call") :
+                  stage == 3 ? (ru ? "Ждём подтверждения" : "Waiting for approval") :
+                  (ru ? "●  Идёт показ экрана" : "●  Sharing screen");
+        }
+        if stage == 1 && host : Body {
+            text: (root.families == "" ? (ru ? "Открываем порт…" : "Opening port…") : root.families + "  ·  TCP 48952") + "   ·   " +
+                (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining");
+            color: #c5b6eb;
+        }
+        if stage == 1 && host : Body { text: ru ? "Передайте собеседнику доступный ему IP-адрес. Вы сможете отклонить запрос." : "Share a reachable IP address. You can decline the incoming request."; }
+        if stage == 1 && host : ScrollView {
+            VerticalLayout {
+                spacing: 8px;
+                for ip in root.addresses : LineEdit {
+                    text: ip; read-only: true;
+                    changed has-focus => { if self.has-focus {self.select-all();} }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+        if stage > 1 : Body {
+            text: root.peer + (stage == 2 || stage == 3 ? "   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining") : "");
+        }
+        if stage == 2 || stage == 3 : Heading { text: root.code; color: #be9bff; font-size: 34px; letter-spacing: 3px; }
+        if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит экран и курсор. Отклоните запрос, если код отличается или вы не знаете собеседника." : "Your peer will see your screen and cursor. Reject unfamiliar peers and mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
         if stage == 2 && host : CheckBox {
             text: ru ? "Разрешить мышь и клавиатуру на этот сеанс" : "Allow mouse and keyboard for this session";
             checked <=> root.grant;
         }
-        if stage == 4 : Body {
+        if stage == 2 && host : CheckBox {
+            text: ru ? "Передавать системный звук" : "Share system audio";
+            checked <=> root.sound-grant;
+        }
+        if stage == 4 : Body { text: root.stats == "" ? (ru ? "Подготовка видео…" : "Preparing video…") : root.stats; color: #c5b6eb; }
+        if stage == 4 && host : Body {
             color: interactive ? #ffb47a : #b6b6c4;
-            text: interactive ? (host ? (ru ? "● Собеседник управляет компьютером" : "● Peer has control") :
-                (ru ? "Щёлкните по изображению для ввода" : "Click the image to send input")) :
-                (ru ? "Только просмотр" : "View only");
+            text: interactive ? (ru ? "Собеседник управляет компьютером" : "Peer has control") : (ru ? "Только просмотр" : "View only");
         }
-        if stage == 4 && !host : screen := Rectangle {
-            min-height: 100px; min-width: 100px; vertical-stretch: 1;
-            background: #07070b;
-            property <float> ratio: root.frame.width / max(1,root.frame.height);
-            Image { source: root.frame; image-fit: contain; }
-            if interactive && root.frame.width > 0 : keys := FocusScope {
-                width: min(screen.width, screen.height * screen.ratio);
-                height: min(screen.height, screen.width / screen.ratio);
-                x: (screen.width - self.width) / 2;
-                y: (screen.height - self.height) / 2;
-                changed has-focus => { if (!self.has-focus) { root.release-input(); } }
-                key-pressed(ev) => { root.keyboard(root.key-name(ev.text),true); return accept; }
-                key-released(ev) => { root.keyboard(root.key-name(ev.text),false); return accept; }
-                TouchArea {
-                    moved => { if (keys.has-focus) { root.point(self.mouse-x/self.width,self.mouse-y/self.height); } }
-                    pointer-event(ev) => {
-                        if (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up) {
-                            keys.focus();
-                            root.point(self.mouse-x/self.width,self.mouse-y/self.height);
-                            root.button(ev.button == PointerEventButton.left ? 1 : ev.button == PointerEventButton.right ? 2 : ev.button == PointerEventButton.middle ? 3 : 0, ev.kind == PointerEventKind.down);
-                        }
-                        if (ev.kind == PointerEventKind.cancel) { root.release-input(); }
-                    }
-                    scroll-event(ev) => {
-                        if (keys.has-focus && ev.delta-y != 0px) { root.wheel(ev.delta-y > 0px ? -1 : 1); }
-                        return accept;
-                    }
-                }
-            }
-        }
-        if stage != 4 || host : Rectangle { vertical-stretch: 1; }
+        if stage == 4 && audio-failed : Body { color: #ffb47a; text: ru ? "Системный звук недоступен. Видео продолжается." : "System audio unavailable. Video continues."; }
+        if !(stage == 1 && host) : Rectangle { vertical-stretch: 1; }
         HorizontalLayout {
             spacing: 12px;
-            Action { label: ru ? "Остановить" : "Stop"; selected: true; pressed => { root.stop(); } }
-            if stage == 2 : Action { label: host ? (ru ? "Код совпал • Показать" : "Codes match • Share") : (ru ? "Код совпал" : "Codes match"); primary: true; pressed => { root.stage = 3; root.confirm(); } }
+            if stage == 4 && host && interactive : Action {
+                label: ru ? "Отключить управление" : "Revoke control"; centered: true;
+                selected: true; pressed => { root.stop-control(); }
+            }
+            if stage == 4 && root.audio-on : Action {
+                label: ru ? "Остановить звук" : "Stop audio"; centered: true;
+                selected: true; pressed => { root.sound-action(); }
+            }
+            Action { label: stage == 2 ? (ru ? "Отклонить" : "Decline") : (ru ? "Остановить" : "Stop"); danger: true; pressed => { root.stop(); } }
+            if stage == 2 : Action { label: host ? (ru ? "Код совпал • Показать" : "Codes match • Share") : (ru ? "Код совпал" : "Codes match"); primary: true; pressed => { root.confirm(); } }
         }
     }
 }
