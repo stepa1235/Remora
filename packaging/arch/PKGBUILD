@@ -11,9 +11,9 @@ makedepends=(cargo cmake nasm perl pkgconf)
 optdepends=('libpulse: share and play system sound using parec and pacat'
             'nvidia-utils: hardware H.264 encoding with NVENC')
 options=('!strip' '!debug' '!lto')
-_commit=fe0824543c5eaa48283ec5e02128a4ec45085372
+_commit=600891d6d239ae3f1770c9d4dba5b25856fcdd5e
 source=("remora-$_commit.tar.gz::https://codeload.github.com/stepa1235/Remora/tar.gz/$_commit")
-sha256sums=('fc42686d2eedfefa617c8e0144fcde5147237d390361f2c373e2912dc11e7737')
+sha256sums=('6a3bf53408fc0fa0d52fe8f2f55b9287e828764fd524c2fba16bef4104a8d07d')
 
 prepare() {
     cd "Remora-$_commit"
