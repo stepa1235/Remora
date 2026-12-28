@@ -8,6 +8,7 @@ pub struct Settings {
     pub panel: i32,
     pub profile: i32,
     pub software_only: bool,
+    pub disable_update_checks: bool,
 }
 
 impl Settings {
@@ -114,6 +115,7 @@ fn preference_roundtrip() {
         panel: 2,
         profile: 3,
         software_only: true,
+        disable_update_checks: true,
     };
     prefs.write(&path).unwrap();
     assert_eq!(Settings::read(&path), prefs);

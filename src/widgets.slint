@@ -10,6 +10,9 @@ export component Action inherits Rectangle {
     accessible-role: button;
     accessible-label: label;
     accessible-action-default => { root.pressed(); }
+    forward-focus: keys;
+    border-color: keys.has-focus ? #b696ff : transparent;
+    border-width: keys.has-focus ? 1px : 0px;
     animate background { duration: 110ms; }
     callback pressed();
     height: 40px;
@@ -35,6 +38,64 @@ export component Action inherits Rectangle {
         font-weight: 550;
     }
     area := TouchArea { mouse-cursor: pointer; clicked => { root.pressed(); } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                if !event.repeat { root.pressed(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// Draw the current value directly. During session approval a delayed check
+// animation could obscure which permissions have already been selected.
+export component Choice inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    callback toggled();
+    height: 23px;
+    forward-focus: keys;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked <=> root.checked;
+    accessible-label: root.text;
+    accessible-action-default => { root.toggle(); }
+    function toggle() {
+        root.checked = !root.checked;
+        root.toggled();
+    }
+    Rectangle {
+        x: 0px;
+        width: 18px; height: 18px;
+        border-radius: 5px;
+        border-color: keys.has-focus ? #deceff : root.checked ? #a78bfa : hit.has-hover ? #bca3f7 : #626272;
+        border-width: keys.has-focus ? 2px : 1px;
+        background: root.checked ? #8b5cf6 : hit.has-hover ? #322746 : #1b1b22;
+        if root.checked : Image {
+            width: 14px; height: 14px;
+            source: @image-url("../assets/check.svg");
+        }
+    }
+    Text {
+        x: 28px;
+        width: parent.width - self.x;
+        text: root.text;
+        font-size: 14px;
+        color: #e4e3ec;
+        vertical-alignment: center;
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " {
+                if !event.repeat { root.toggle(); }
+                return accept;
+            }
+            return reject;
+        }
+    }
 }
 export component Body inherits Text {
     font-size: 14px;

@@ -97,6 +97,15 @@ pub struct Recorder {
     pending: VecDeque<i16>,
 }
 
+// A loopback endpoint can stop delivering packets while idle. Never splice
+// a partial 20 ms block from before a timeout or device glitch into new audio.
+fn check_continuity(pending: &mut VecDeque<i16>, packet_flags: Option<u32>) {
+    if packet_flags.is_none_or(|flags| flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0)
+    {
+        pending.clear();
+    }
+}
+
 impl Recorder {
     pub fn new() -> io::Result<Self> {
         let stream = Stream::open(true)?;
@@ -114,6 +123,7 @@ impl Recorder {
         let deadline = Instant::now() + TIMEOUT;
         while self.pending.len() < SAMPLES {
             if Instant::now() >= deadline {
+                check_continuity(&mut self.pending, None);
                 return Ok(false);
             }
             if unsafe { self.capture.GetNextPacketSize() }.map_err(io::Error::other)? == 0 {
@@ -135,6 +145,7 @@ impl Recorder {
                     let _ = self.capture.ReleaseBuffer(count);
                     return Err(io::Error::other("invalid WASAPI loopback packet"));
                 }
+                check_continuity(&mut self.pending, Some(flags));
                 let samples = count as usize * 2;
                 if silent {
                     self.pending.resize(self.pending.len() + samples, 0);
@@ -160,6 +171,22 @@ impl Recorder {
             *sample = value;
         }
         Ok(true)
+    }
+}
+
+#[test]
+fn incomplete_blocks_are_kept_only_across_contiguous_packets() {
+    let gap = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
+    let silent = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
+    for flags in [None, Some(gap), Some(gap | silent)] {
+        let mut pending = VecDeque::from([1; SAMPLES / 2]);
+        check_continuity(&mut pending, flags);
+        assert!(pending.is_empty());
+    }
+    for flags in [0, silent] {
+        let mut pending = VecDeque::from([1; SAMPLES / 2]);
+        check_continuity(&mut pending, Some(flags));
+        assert_eq!(pending.len(), SAMPLES / 2);
     }
 }
 

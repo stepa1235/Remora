@@ -14,7 +14,10 @@ use slint::Weak;
 use std::{
     io,
     net::TcpStream,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -145,27 +148,31 @@ fn audio_capture(ui: &Weak<App>, c: &State, tx: Sender<Vec<u8>>) {
 #[derive(Default)]
 struct Flight {
     sent: AtomicU32,
-    acked: AtomicU32,
+    acked: Mutex<u32>,
+    available: Condvar,
 }
 impl Flight {
     fn ack(&self, id: u32) -> io::Result<()> {
-        if self.acked.load(Ordering::Acquire).checked_add(1) != Some(id)
-            || id > self.sent.load(Ordering::Acquire)
-        {
+        let mut acked = self.acked.lock().unwrap();
+        if acked.checked_add(1) != Some(id) || id > self.sent.load(Ordering::Acquire) {
             return Err(invalid());
         }
-        self.acked.store(id, Ordering::Release);
+        *acked = id;
+        self.available.notify_one();
         Ok(())
     }
 
     fn wait(&self, c: &State, id: u32) -> io::Result<()> {
         let start = Instant::now();
-        while id.saturating_sub(self.acked.load(Ordering::Acquire)) > MAX_IN_FLIGHT {
+        let mut acked = self.acked.lock().unwrap();
+        while id.saturating_sub(*acked) > MAX_IN_FLIGHT {
             c.check()?;
             if start.elapsed() > TIMEOUT {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            thread::sleep(Duration::from_millis(2));
+            // Resume on the actual acknowledgement. The timeout only serves
+            // to notice cancellation if the viewer stops responding.
+            (acked, _) = self.available.wait_timeout(acked, SHORT).unwrap();
         }
         c.check()
     }
@@ -323,9 +330,24 @@ fn capture(ui: &Weak<App>, c: &State, tx: &Sender<Vec<u8>>, flight: &Flight) -> 
     let mut stats = Stats::new();
     let mut id = 1u32;
     let mut due = Instant::now();
+    #[cfg(all(target_os = "windows", not(feature = "smoke")))]
+    let first_frame = due + Duration::from_secs(3);
     loop {
         flight.wait(c, id)?;
-        let image = profile.adjust(source.next()?)?;
+        let frame = match source.next() {
+            // DXGI can be slow to produce the initial frame. Each short
+            // wait returns here so that Stop still cancels promptly.
+            #[cfg(all(target_os = "windows", not(feature = "smoke")))]
+            Err(e)
+                if size == (0, 0)
+                    && e.kind() == io::ErrorKind::TimedOut
+                    && Instant::now() < first_frame =>
+            {
+                continue;
+            }
+            other => other?,
+        };
+        let image = profile.adjust(frame)?;
         c.check()?;
         if size != image.dimensions() {
             size = image.dimensions();
@@ -553,5 +575,21 @@ mod tests {
         assert!(f.ack(1).is_err());
         assert!(f.ack(3).is_err());
         f.ack(2).unwrap();
+    }
+
+    #[test]
+    fn a_full_frame_window_resumes_on_ack_and_honors_stop() {
+        let flight = Flight::default();
+        let state = State::new(Default::default());
+        flight.sent.store(MAX_IN_FLIGHT, Ordering::Release);
+        flight.wait(&state, MAX_IN_FLIGHT).unwrap();
+        thread::scope(|s| {
+            let waiter = s.spawn(|| flight.wait(&state, MAX_IN_FLIGHT + 1));
+            flight.ack(1).unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+        state.shutdown();
+        let error = flight.wait(&state, MAX_IN_FLIGHT + 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 }

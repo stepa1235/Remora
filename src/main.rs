@@ -17,6 +17,7 @@ mod session;
 mod settings;
 #[cfg(not(feature = "smoke"))]
 mod sound_device;
+mod updates;
 mod video;
 #[cfg(all(target_os = "windows", not(feature = "smoke")))]
 mod windows_capture;
@@ -123,6 +124,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     ui.set_system_ru(windows_shell::system_ru());
     ui.set_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_auto_check(!prefs.disable_update_checks);
+    if !cfg!(feature = "smoke") {
+        updates::install(&ui);
+    }
     ui.set_profile(prefs.profile);
     ui.set_hardware(!prefs.software_only);
     ui.set_language(prefs.language);
@@ -183,6 +188,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 language: app.get_language(),
                 panel: app.get_panel(),
                 software_only: !app.get_hardware(),
+                disable_update_checks: !app.get_auto_check(),
                 profile: app.get_profile(),
             };
             app.set_failed(prefs.write(&path).is_err());

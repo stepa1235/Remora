@@ -8,10 +8,42 @@ pub struct Controller {
     held: Vec<Control>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Control {
     Key(Key),
     Button(Button),
+    #[cfg(target_os = "windows")]
+    Character(char, Option<u8>),
+}
+
+impl Control {
+    fn for_key(key: Key) -> Self {
+        #[cfg(target_os = "windows")]
+        if let Key::Unicode(ch) = key {
+            use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+            // VkKeyScanEx stores modifier state in the high byte. Our peer
+            // already sends modifiers. Keep the low byte until key-up, even
+            // if the focused application changes its keyboard layout.
+            let vk = VIRTUAL_KEY::try_from(key).ok().map(|vk| vk.0 as u8);
+            return Self::Character(ch, vk);
+        }
+        Self::Key(key)
+    }
+
+    fn same_input(self, other: Self) -> bool {
+        match (self, other) {
+            // Slint may send "A" on press and "a" on release if Shift was
+            // released first. Always release the original held key.
+            (Self::Key(Key::Unicode(a)), Self::Key(Key::Unicode(b))) => {
+                a.to_lowercase().eq(b.to_lowercase())
+            }
+            #[cfg(target_os = "windows")]
+            (Self::Character(a, vk), Self::Character(b, other_vk)) => {
+                (vk.is_some() && vk == other_vk) || a.to_lowercase().eq(b.to_lowercase())
+            }
+            _ => self == other,
+        }
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -57,6 +89,10 @@ impl Controller {
         let settings = Settings::default();
         #[cfg(target_os = "linux")]
         let settings = {
+            if std::env::var_os("WAYLAND_SOCKET").is_some() {
+                // Only open a private connection, just like screen capture.
+                return Err(io::Error::other("inherited Wayland socket is unsupported"));
+            }
             // Enigo otherwise sends events through both backends in a
             // Wayland session with XWayland. Never inject into a second seat.
             let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -99,7 +135,7 @@ impl Controller {
                 };
                 self.change(Control::Button(button), *down)
             }
-            Event::Key(name, down) => self.change(Control::Key(key(name)?), *down),
+            Event::Key(name, down) => self.change(Control::for_key(key(name)?), *down),
             Event::Release => self.release(),
         }
     }
@@ -108,12 +144,24 @@ impl Controller {
         match control {
             Control::Button(b) => self.device.button(b, dir),
             Control::Key(k) => self.device.key(k, dir),
+            #[cfg(target_os = "windows")]
+            Control::Character(_, Some(vk)) => self.device.key(Key::Other(vk.into()), dir),
+            #[cfg(target_os = "windows")]
+            Control::Character(ch, None) => {
+                // Enigo's text fallback emits both halves of a Unicode
+                // keystroke. A second call on release would type it twice.
+                if dir == Direction::Press {
+                    self.device.text(ch.encode_utf8(&mut [0; 4]))
+                } else {
+                    Ok(())
+                }
+            }
         }
         .map_err(io::Error::other)
     }
 
     fn change(&mut self, control: Control, down: bool) -> io::Result<()> {
-        match (self.held.iter().position(|c| *c == control), down) {
+        match (self.held.iter().position(|c| c.same_input(control)), down) {
             (None, true) => {
                 if self.held.len() >= 64 {
                     return Err(invalid("too many simultaneous inputs"));
@@ -122,7 +170,7 @@ impl Controller {
                 self.emit(control, Direction::Press)?;
             }
             (Some(i), false) => {
-                self.emit(control, Direction::Release)?;
+                self.emit(self.held[i], Direction::Release)?;
                 self.held.remove(i);
             }
             _ => {} // Ignore repeats and releases we didn't press.
@@ -153,6 +201,25 @@ impl Drop for Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_after_shift_matches_the_original_letter() {
+        let input = |ch| Control::for_key(Key::Unicode(ch));
+        assert!(input('Я').same_input(input('я')));
+        assert!(input('A').same_input(input('a')));
+        assert!(!input('A').same_input(input('B')));
+        assert!(!input('a').same_input(Control::Key(Key::Shift)));
+        assert!(!input('я').same_input(input('ё')));
+    }
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn unmapped_text_and_shifted_keys() {
+        assert_eq!(
+            Control::for_key(Key::Unicode('🙂')),
+            Control::Character('🙂', None)
+        );
+        assert!(Control::Character('!', Some(49)).same_input(Control::Character('1', Some(49))));
+        assert!(!Control::Character('🙂', None).same_input(Control::Character('🙃', None)));
+    }
     #[test]
     fn coordinates_stay_inside_display() {
         assert_eq!(pixel(0, 1920).unwrap(), 0);

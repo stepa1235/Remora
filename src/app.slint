@@ -1,6 +1,6 @@
-import { LineEdit, ComboBox, CheckBox, Palette, ScrollView } from "std-widgets.slint";
+import { LineEdit, ComboBox, Palette, ScrollView } from "std-widgets.slint";
 
-import { Action, Body, Heading } from "widgets.slint";
+import { Action, Body, Choice, Heading } from "widgets.slint";
 import { Viewer } from "viewer.slint";
 
 export component App inherits Window {
@@ -42,6 +42,20 @@ export component App inherits Window {
     in property <string> stats;
     in property <string> code;
     in property <string> version;
+    in-out property <bool> auto-check: true;
+    in property <bool> checking;
+    in property <bool> checked;
+    in property <bool> no-releases;
+    in property <bool> check-failed;
+    in property <bool> open-failed;
+    in property <string> available-version;
+    callback check-updates(bool);
+    callback open-releases();
+    Timer {
+        running: root.auto-check && root.stage == 0;
+        interval: 3600s;
+        triggered => { root.check-updates(false); }
+    }
     in property <[string]> addresses;
     callback refresh();
     callback sound-action();
@@ -69,8 +83,8 @@ export component App inherits Window {
             k == Key.Tab ? "Tab" : k == Key.Escape ? "Escape" :
             k == Key.LeftArrow ? "Left" : k == Key.RightArrow ? "Right" :
             k == Key.UpArrow ? "Up" : k == Key.DownArrow ? "Down" :
-            k == Key.Delete ? "Delete" : k == Key.Shift ? "Shift" :
-            k == Key.Control ? "Control" : k == Key.Alt ? "Alt" : k;
+            k == Key.Delete ? "Delete" : (k == Key.Shift || k == Key.ShiftR) ? "Shift" :
+            (k == Key.Control || k == Key.ControlR) ? "Control" : k == Key.Alt ? "Alt" : k;
     }
     callback save();
     callback toggle-startup(bool);
@@ -93,6 +107,16 @@ export component App inherits Window {
                 Action { symbol: @image-url("../assets/connect.svg"); label: ru ? "Подключение" : "Connect"; selected: page == 0; pressed => { page = 0; } }
                 Action { symbol: @image-url("../assets/devices.svg"); label: ru ? "Устройства" : "Devices"; selected: page == 1; pressed => { root.refresh(); page = 1; } }
                 Action { symbol: @image-url("../assets/settings.svg"); label: ru ? "Настройки" : "Settings"; selected: page == 2; pressed => { page = 2; } }
+                Action {
+                    symbol: @image-url("../assets/update.svg");
+                    label: ru ? "Обновления" : "Updates";
+                    selected: page == 3;
+                    pressed => { page = 3; }
+                    if root.available-version != "" : Rectangle {
+                        x: parent.width - 18px; width: 7px; height: 7px;
+                        border-radius: 4px; background: #a78bfa;
+                    }
+                }
                 Rectangle { vertical-stretch: 1; }
                 Body { width: 148px; x: 14px; color: #858594; text: "Remora  " + root.version; }
                 Action { symbol: @image-url("../assets/exit.svg"); label: ru ? "Выйти" : "Quit"; pressed => { root.exit-app(); } }
@@ -155,7 +179,7 @@ export component App inherits Window {
                             ru ? "Экономия  ·  720p 30 FPS" : "Economy  ·  720p 30 FPS"];
                     current-index <=> root.profile; selected(value) => { root.save(); }
                 }
-                CheckBox { text: ru ? "Использовать NVIDIA NVENC, если доступно" : "Prefer NVIDIA NVENC when available"; checked <=> root.hardware; toggled => {root.save();} }
+                Choice { text: ru ? "Использовать NVIDIA NVENC, если доступно" : "Prefer NVIDIA NVENC when available"; checked <=> root.hardware; toggled => {root.save();} }
                 Body { font-size: 13px; text: ru ? "Профиль задаёт пределы разрешения и частоты кадров. Если NVENC недоступен, используется процессор." : "Profiles set upper limits. CPU encoding is used if NVENC is unavailable."; }
                 Rectangle {height: 1px; background: #303038;}
                 Body { text: ru ? "Панель сеанса" : "Session toolbar"; }
@@ -165,8 +189,73 @@ export component App inherits Window {
                 }
                 Body { text: ru ? "Язык интерфейса" : "Interface language"; }
                 ComboBox { model: [ru ? "Системный" : "System", "Русский", "English"]; current-index <=> root.language; selected(value) => { root.save(); } }
-                CheckBox { text: ru ? "Запускать при входе в систему" : "Launch at login"; checked <=> root.startup; toggled => { root.toggle-startup(self.checked); } }
+                Choice { text: ru ? "Запускать при входе в систему" : "Launch at login"; checked <=> root.startup; toggled => { root.toggle-startup(self.checked); } }
                 Body { text: has-tray ? (ru ? "При закрытии сеанс завершится, а окно свернётся в трей." : "Closing the window ends the session and minimizes to tray.") : (ru ? "Трей недоступен. Закрытие завершит приложение." : "Tray unavailable. Closing quits the app."); }
+                if failed : Body { color: #ff9988; text: ru ? "Не удалось сохранить настройки" : "Could not save preferences"; }
+                Rectangle { vertical-stretch: 1; }
+            }
+            if page == 3 : VerticalLayout {
+                padding: 34px;
+                spacing: 15px;
+                Heading { text: ru ? "Обновления" : "Updates"; font-size: 24px; }
+                Rectangle {
+                    height: 92px;
+                    border-radius: 12px;
+                    background: #1b1b23;
+                    border-color: #30303b;
+                    border-width: 1px;
+                    HorizontalLayout {
+                        padding: 18px;
+                        spacing: 16px;
+                        Rectangle {
+                            width: 44px;
+                            Image { width: 44px; height: 44px; source: @image-url("../assets/remora.svg"); }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Heading { text: "Remora  " + root.version; font-size: 17px; }
+                            Body {
+                                color: root.check-failed ? #ffb1a2 : root.available-version != "" ? #c4a8ff : #aaaab6;
+                                text: root.checking ? (ru ? "Проверяем новые версии…" : "Checking for updates…") :
+                                    root.check-failed ? (ru ? "Не удалось связаться с GitHub" : "Could not reach GitHub") :
+                                    root.available-version != "" ? (ru ? "Доступна версия " : "Version available   ") + root.available-version :
+                                    root.no-releases ? (ru ? "Стабильных выпусков пока нет" : "No stable releases yet") :
+                                    root.checked ? (ru ? "У вас последняя версия" : "You’re up to date") :
+                                    (ru ? "Проверка ещё не выполнялась" : "No checks yet");
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 12px;
+                    Action {
+                        width: 210px;
+                        primary: root.available-version == "";
+                        centered: true;
+                        selected: !self.primary;
+                        opacity: root.checking ? 0.6 : 1;
+                        label: ru ? "Проверить сейчас" : "Check now";
+                        pressed => { if (!root.checking) { root.check-updates(true); } }
+                    }
+                    Action {
+                        primary: root.available-version != "";
+                        centered: true;
+                        label: ru ? "Выпуски на GitHub ↗" : "GitHub Releases ↗";
+                        pressed => { root.open-releases(); }
+                    }
+                }
+                if open-failed : Body { color: #ff9988; text: "github.com/stepa1235/Remora/releases"; }
+                Rectangle { height: 1px; background: #303038; }
+                Choice {
+                    text: ru ? "Проверять обновления раз в сутки" : "Check for updates daily";
+                    checked <=> root.auto-check;
+                    toggled => { root.save(); if (self.checked) { root.check-updates(false); } }
+                }
+                Body {
+                    text: ru ? "Remora запрашивает список выпусков на GitHub без данных сеанса. Вы сами решаете, когда скачать и установить новую версию." :
+                        "Remora checks GitHub Releases without sending session data. You decide when to download and install an update.";
+                }
                 if failed : Body { color: #ff9988; text: ru ? "Не удалось сохранить настройки" : "Could not save preferences"; }
                 Rectangle { vertical-stretch: 1; }
             }
@@ -224,11 +313,11 @@ export component App inherits Window {
         }
         if stage == 2 || stage == 3 : Heading { text: root.code; color: #be9bff; font-size: 34px; letter-spacing: 3px; }
         if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит экран и курсор. Отклоните запрос, если код отличается или вы не знаете собеседника." : "Your peer will see your screen and cursor. Reject unfamiliar peers and mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
-        if stage == 2 && host : CheckBox {
+        if stage == 2 && host : Choice {
             text: ru ? "Разрешить мышь и клавиатуру на этот сеанс" : "Allow mouse and keyboard for this session";
             checked <=> root.grant;
         }
-        if stage == 2 && host : CheckBox {
+        if stage == 2 && host : Choice {
             text: ru ? "Передавать системный звук" : "Share system audio";
             checked <=> root.sound-grant;
         }

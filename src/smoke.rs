@@ -58,6 +58,65 @@ fn check_toolbar(app: &App) {
     }
 }
 
+/// Exercise the actual Slint event handlers on the synthetic image. Lose and
+/// regain focus in one turn, while a key is held. No OS input is generated.
+fn exercise_focus(app: &App) {
+    use slint::platform::{PointerEventButton, WindowEvent::*};
+    let window = app.window();
+    let size = window.size().to_logical(window.scale_factor());
+    let position = slint::LogicalPosition::new(size.width / 2., size.height / 2.);
+    let button = PointerEventButton::Left;
+    for event in [
+        WindowActiveChanged(true),
+        PointerPressed { position, button },
+        PointerReleased { position, button },
+        PointerMoved {
+            position: slint::LogicalPosition::new(position.x + 12., position.y),
+        },
+        KeyPressed { text: "w".into() },
+        WindowActiveChanged(false),
+        WindowActiveChanged(true),
+        // Restoring focus alone must not reactivate control.
+        KeyReleased { text: "w".into() },
+        KeyPressed { text: "z".into() },
+        KeyReleased { text: "z".into() },
+        PointerMoved { position },
+    ] {
+        window.dispatch_event(event);
+    }
+}
+
+fn check_input(received: &[Event], control: bool) {
+    use Event::*;
+    if !control {
+        assert!(received.is_empty());
+        return;
+    }
+    let [
+        Move(x, _),
+        Button(1, true),
+        Move(..),
+        Button(1, false),
+        moves @ ..,
+        Key(key, true),
+        Release,
+        Move(32768, 65535),
+        Button(1, true),
+        Key(direct, true),
+        Scroll(-1),
+        Release,
+    ] = received
+    else {
+        panic!("unexpected input events: {received:?}");
+    };
+    assert_eq!(key, "w");
+    assert_eq!(direct, "a");
+    // Slint also issues a hover refresh on button-up. The network queue
+    // may coalesce it with the subsequent unpressed pointer movement.
+    assert!(moves.iter().all(|e| matches!(e, Move(..))));
+    assert!(matches!(moves.last(), Some(Move(next, _)) if next > x));
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let flag = |name: &str| std::env::args().any(|a| a == name);
     if flag("--peer-host") || flag("--peer-viewer") {
@@ -124,8 +183,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     4 => {
                         snapshot(&viewer, "addresses");
-                        viewer.set_page(0);
+                        viewer.set_checked(true);
+                        viewer.set_no_releases(true);
+                        viewer.set_page(3);
                         host.invoke_start(true, "".into());
+                    }
+                    5 => {
+                        snapshot(&viewer, "updates");
+                        viewer.set_page(0);
                     }
                     7 => {
                         snapshot(&host, "listen");
@@ -186,6 +251,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             "{}",
                             viewer.get_stats()
                         );
+                        exercise_focus(&viewer);
                         viewer.invoke_point(0.5, 1.0);
                         viewer.invoke_button(1, true);
                         viewer.invoke_keyboard("a".into(), true);
@@ -208,23 +274,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (-3, (4, 4))
                         if viewer.get_stats().contains("FPS")
                             && (!audio || count >= 3)
-                            && (!control || RECEIVED.lock().unwrap().len() >= 5) =>
+                            && (!control
+                                || RECEIVED
+                                    .lock()
+                                    .unwrap()
+                                    .ends_with(&[Event::Scroll(-1), Event::Release])) =>
                     {
                         let received = RECEIVED.lock().unwrap();
-                        if control {
-                            assert_eq!(
-                                *received,
-                                vec![
-                                    Event::Move(32768, 65535),
-                                    Event::Button(1, true),
-                                    Event::Key("a".into(), true),
-                                    Event::Scroll(-1),
-                                    Event::Release
-                                ]
-                            );
-                        } else {
-                            assert!(received.is_empty());
-                        }
+                        check_input(&received, control);
                         println!(
                             "PASS {ip}, events={}, opus={count}, {}",
                             received.len(),
@@ -255,7 +312,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         set(-5);
                     }
                     (-5, (4, 4)) => {
-                        assert_eq!(RECEIVED.lock().unwrap().len(), if control { 5 } else { 0 });
+                        check_input(&RECEIVED.lock().unwrap(), control);
                         assert_eq!(viewer.get_frame().size().width, width);
                         snapshot(&viewer, "revoked");
                         host.invoke_stop();

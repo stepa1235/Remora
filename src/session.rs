@@ -19,6 +19,8 @@ use std::{
 };
 
 const PORT: u16 = 48952;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const REQUEST_POLL: Duration = Duration::from_millis(40);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const READY: &[u8] = b"ready";
 #[derive(Default, Copy, Clone, Debug, PartialEq)]
@@ -144,10 +146,90 @@ fn listen_v6(address: SocketAddr) -> io::Result<TcpListener> {
     Ok(TcpListener::from(socket))
 }
 
+#[cfg(target_os = "linux")]
+fn poll_connect(socket: &socket2::Socket, timeout: Duration) -> io::Result<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec::try_from(timeout).map_err(|_| io::ErrorKind::InvalidInput)?;
+    Ok(poll(&mut [PollFd::new(socket, PollFlags::OUT)], Some(&timeout))? != 0)
+}
+
+#[cfg(target_os = "windows")]
+fn poll_connect(socket: &socket2::Socket, timeout: Duration) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        POLLWRNORM, SOCKET, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
+    let mut fd = WSAPOLLFD {
+        fd: SOCKET(socket.as_raw_socket() as usize),
+        events: POLLWRNORM,
+        ..Default::default()
+    };
+    let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: fd is a single writable descriptor. Its borrowed socket stays
+    // alive on this thread throughout WSAPoll.
+    unsafe {
+        match WSAPoll(&mut fd, 1, ms) {
+            SOCKET_ERROR => Err(io::Error::from_raw_os_error(WSAGetLastError().0)),
+            n => Ok(n > 0),
+        }
+    }
+}
+
+fn wait_for_connect(
+    c: &State,
+    deadline: Instant,
+    mut poll: impl FnMut(Duration) -> io::Result<bool>,
+) -> io::Result<()> {
+    loop {
+        c.check()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match poll(remaining.min(REQUEST_POLL)) {
+            Ok(true) => return c.check(),
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+// Keep one connection attempt on the session thread. Stop can drop the
+// pending socket within a poll interval, before there is a stream to shut down.
+fn connect_ip(c: &State, address: SocketAddr) -> io::Result<TcpStream> {
+    use socket2::{Domain, Socket, Type};
+    c.check()?;
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    let pending = match socket.connect(&address.into()) {
+        Ok(()) => false,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+        #[cfg(target_os = "linux")]
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) => true,
+        Err(e) => return Err(e),
+    };
+    if pending {
+        wait_for_connect(c, Instant::now() + CONNECT_TIMEOUT, |timeout| {
+            let ready = poll_connect(&socket, timeout)?;
+            // Readiness can also signal a refused connection. Check SO_ERROR
+            // on timeouts too, for Winsock versions that miss failure events.
+            if let Some(e) = socket.take_error()? {
+                return Err(e);
+            }
+            Ok(ready)
+        })?;
+    }
+    c.check()?;
+    socket.set_nonblocking(false)?;
+    Ok(socket.into())
+}
+
 fn connect(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<TcpStream> {
     if !host {
-        return TcpStream::connect_timeout(&endpoint(address)?, Duration::from_secs(6));
+        return connect_ip(c, endpoint(address)?);
     }
+    c.check()?;
     let v4 = if cfg!(feature = "smoke") {
         Ipv4Addr::LOCALHOST
     } else {
@@ -195,7 +277,7 @@ fn connect(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<T
                 Err(e) => return Err(e),
             }
         }
-        thread::sleep(Duration::from_millis(40));
+        let _ = c.wake.recv_timeout(REQUEST_POLL);
     }
     Err(io::ErrorKind::TimedOut.into())
 }
@@ -229,8 +311,7 @@ fn wait_for_approval(
     timeout: Duration,
 ) -> io::Result<Grants> {
     let deadline = Instant::now() + timeout;
-    let poll = Duration::from_millis(40);
-    socket.set_read_timeout(Some(poll))?;
+    socket.set_read_timeout(Some(REQUEST_POLL))?;
     let mut viewer_ready = false;
     loop {
         c.check()?;
@@ -256,7 +337,7 @@ fn wait_for_approval(
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 viewer_ready = true;
-                socket.set_read_timeout(Some(poll))?;
+                socket.set_read_timeout(Some(REQUEST_POLL))?;
             }
             Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
             Err(e)
@@ -507,12 +588,79 @@ mod tests {
         assert!(endpoint(" ::1 ").unwrap().is_ipv6());
         assert_eq!(endpoint("127.0.0.1").unwrap().port(), PORT);
     }
+
+    #[test]
+    fn stopping_interrupts_an_outgoing_request_even_if_it_just_connected() {
+        for ready in [false, true] {
+            let c = State::new(Options::default());
+            let mut polls = 0;
+            let result = wait_for_connect(&c, Instant::now() + CONNECT_TIMEOUT, |timeout| {
+                polls += 1;
+                assert!(timeout > Duration::ZERO && timeout <= REQUEST_POLL);
+                c.cancel();
+                Ok(ready)
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(polls, 1);
+        }
+    }
+
+    #[test]
+    fn expired_connection_deadline_never_polls() {
+        let c = State::new(Options::default());
+        let result = wait_for_connect(&c, Instant::now(), |_| panic!("unexpected poll"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn outgoing_loopback_connects_and_can_be_cancelled() {
+        let c = State::new(Options::default());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = connect_ip(&c, address).unwrap();
+        assert_eq!(peer.peer_addr().unwrap(), address);
+        #[cfg(target_os = "linux")]
+        assert!(
+            !rustix::fs::fcntl_getfl(&peer)
+                .unwrap()
+                .contains(rustix::fs::OFlags::NONBLOCK)
+        );
+        let stream = listener.accept().unwrap().0;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        c.attach(&peer).unwrap();
+        c.cancel();
+        assert_eq!(stream.peek(&mut [0]).unwrap(), 0);
+        assert_eq!(
+            connect_ip(&c, address).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn outgoing_loopback_reports_refusal() {
+        // Reserve a local port without listening, avoiding races with a
+        // second test binding a port that was just released.
+        use socket2::{Domain, Socket, Type};
+        let reserved = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        reserved
+            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())
+            .unwrap();
+        let address = reserved.local_addr().unwrap().as_socket().unwrap();
+        let c = State::new(Options::default());
+        assert_eq!(
+            connect_ip(&c, address).unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn ipv6_listener_reopens_after_a_session() {
         let listener = listen_v6(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).unwrap();
         let addr = listener.local_addr().unwrap();
-        let peer = TcpStream::connect(addr).unwrap();
+        let peer = connect_ip(&State::new(Options::default()), addr).unwrap();
         let stream = listener.accept().unwrap().0;
         drop(listener);
         drop(stream);

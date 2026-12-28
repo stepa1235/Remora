@@ -43,7 +43,8 @@ export component Viewer inherits Rectangle {
     keys := FocusScope {
         width: root.width;
         height: root.height;
-        changed has-focus => { if (!self.has-focus) { root.release(); } }
+        // A quick focus loss and regain can occur before property changes run.
+        focus-lost => { root.release(); }
         key-pressed(ev) => {
             if ev.text == Key.F8 {
                 if !ev.repeat {
@@ -65,17 +66,19 @@ export component Viewer inherits Rectangle {
             y: (root.height - self.height) / 2;
             Image { width: parent.width; height: parent.height; source: root.frame; image-fit: fill; }
             TouchArea {
-                moved => { if (root.interactive && root.active) { root.point(self.mouse-x/self.width,self.mouse-y/self.height); } }
                 pointer-event(ev) => {
                     if ev.kind == PointerEventKind.down {
                         keys.focus();
                         root.active = root.interactive;
                     }
-                    if root.interactive && root.active && (ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up) {
-                        root.point(self.mouse-x/self.width,self.mouse-y/self.height);
-                        root.button(ev.button == PointerEventButton.left ? 1 : ev.button == PointerEventButton.right ? 2 : ev.button == PointerEventButton.middle ? 3 : 0, ev.kind == PointerEventKind.down);
-                    }
                     if ev.kind == PointerEventKind.cancel { root.release(); }
+                    if root.interactive && root.active {
+                        // TouchArea.moved only runs during a drag. Forward hover too.
+                        root.point(self.mouse-x/self.width,self.mouse-y/self.height);
+                        if ev.kind == PointerEventKind.down || ev.kind == PointerEventKind.up {
+                            root.button(ev.button == PointerEventButton.left ? 1 : ev.button == PointerEventButton.right ? 2 : ev.button == PointerEventButton.middle ? 3 : 0, ev.kind == PointerEventKind.down);
+                        }
+                    }
                 }
                 scroll-event(ev) => {
                     if root.interactive && root.active && ev.delta-y != 0px { root.wheel(ev.delta-y > 0px ? -1 : 1); }

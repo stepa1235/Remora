@@ -7,7 +7,7 @@ use image::{
 use std::{io, mem::size_of, ptr, slice};
 use windows::{
     Win32::{
-        Foundation::{E_NOINTERFACE, HMODULE},
+        Foundation::{E_NOINTERFACE, HMODULE, POINT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -22,6 +22,7 @@ use windows::{
 const MAX_PIXELS: u64 = 3840 * 2160;
 
 pub struct Desktop {
+    primary: PrimaryDisplay,
     duplication: Option<Duplication>,
     surface: Surface,
     previous: Option<RgbImage>,
@@ -30,7 +31,8 @@ pub struct Desktop {
 impl Desktop {
     pub fn new() -> io::Result<Self> {
         let _dpi = PhysicalPixels::new()?;
-        let (width, height) = screen_size();
+        let primary = PrimaryDisplay::current()?;
+        let (width, height) = primary.size;
         if width <= 0
             || height <= 0
             || width > 16384
@@ -39,12 +41,13 @@ impl Desktop {
         {
             return Err(io::Error::other("unsupported primary display size"));
         }
-        let duplication = match Duplication::new(width, height) {
+        let duplication = match Duplication::new(primary) {
             Ok(dup) => Some(dup),
             Err(e) if matches!(e.code(), DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE) => None,
             Err(e) => return Err(io::Error::other(e)),
         };
         Ok(Self {
+            primary,
             duplication,
             surface: Surface::new(width, height)?,
             previous: None,
@@ -61,10 +64,8 @@ impl Desktop {
 
     pub fn next(&mut self) -> io::Result<RgbImage> {
         let _dpi = PhysicalPixels::new()?;
+        self.primary.check(PrimaryDisplay::current()?)?;
         let surface = &mut self.surface;
-        if screen_size() != (surface.width, surface.height) {
-            return Err(io::Error::other("primary display changed"));
-        }
         let cursor = if let Some(dup) = self.duplication.as_mut() {
             match dup.grab(surface, self.previous.is_some())? {
                 Some(cursor) => cursor,
@@ -82,6 +83,9 @@ impl Desktop {
             surface.draw_cursor();
         }
         let rgb = surface.rgb()?;
+        // GetDC(None) follows the primary monitor. Discard this frame if the
+        // desktop changed during capture, even between equal-sized displays.
+        self.primary.check(PrimaryDisplay::current()?)?;
         if self.duplication.is_some() {
             self.previous = Some(rgb.clone());
         }
@@ -89,8 +93,39 @@ impl Desktop {
     }
 }
 
-fn screen_size() -> (i32, i32) {
-    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PrimaryDisplay {
+    monitor: HMONITOR,
+    size: (i32, i32),
+}
+
+impl PrimaryDisplay {
+    fn current() -> io::Result<Self> {
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if monitor.is_invalid()
+            || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+            || info.dwFlags & MONITORINFOF_PRIMARY == 0
+            || info.rcMonitor.left != 0
+            || info.rcMonitor.top != 0
+        {
+            return Err(io::Error::other("primary display unavailable"));
+        }
+        Ok(Self {
+            monitor,
+            size: (info.rcMonitor.right, info.rcMonitor.bottom),
+        })
+    }
+
+    fn check(self, current: Self) -> io::Result<()> {
+        if current != self {
+            return Err(io::Error::other("primary display changed"));
+        }
+        Ok(())
+    }
 }
 
 // Avoid virtualized screen coordinates without changing Slint's GUI thread.
@@ -121,7 +156,8 @@ struct Duplication {
 }
 
 impl Duplication {
-    fn new(width: i32, height: i32) -> WinResult<Self> {
+    fn new(primary: PrimaryDisplay) -> WinResult<Self> {
+        let (width, height) = primary.size;
         // Create the D3D device on the adapter that actually drives the
         // primary display, including hybrid graphics laptops.
         unsafe {
@@ -138,10 +174,10 @@ impl Duplication {
                     };
                     let desc = output.GetDesc()?;
                     let area = desc.DesktopCoordinates;
-                    if !desc.AttachedToDesktop.as_bool() || area.left != 0 || area.top != 0 {
+                    if !desc.AttachedToDesktop.as_bool() || desc.Monitor != primary.monitor {
                         continue;
                     }
-                    if area.right != width || area.bottom != height {
+                    if (area.left, area.top, area.right, area.bottom) != (0, 0, width, height) {
                         return Err(DXGI_ERROR_ACCESS_LOST.into());
                     }
                     // Rotated outputs have unrotated DXGI surfaces, while GDI
@@ -427,6 +463,26 @@ impl Drop for Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_stays_on_the_original_display() {
+        // Opaque test identifiers only. No display API is called.
+        let original = PrimaryDisplay {
+            monitor: HMONITOR(ptr::without_provenance_mut(1)),
+            size: (1920, 1080),
+        };
+        let switched = PrimaryDisplay {
+            monitor: HMONITOR(ptr::without_provenance_mut(2)),
+            ..original
+        };
+        let rotated = PrimaryDisplay {
+            size: (1080, 1920),
+            ..original
+        };
+        assert!(original.check(original).is_ok());
+        assert!(original.check(switched).is_err());
+        assert!(original.check(rotated).is_err());
+    }
+
     #[test]
     fn scaling_respects_receiver_limits() {
         assert_eq!(target_size(1920, 1080), (1920, 1080));
