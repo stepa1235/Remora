@@ -37,7 +37,6 @@ export component Action inherits Rectangle {
         font-size: 15px;
         font-weight: 550;
     }
-    area := TouchArea { mouse-cursor: pointer; clicked => { root.pressed(); } }
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
@@ -47,6 +46,8 @@ export component Action inherits Rectangle {
             return reject;
         }
     }
+    // Keep pointer handling above the keyboard focus scope.
+    area := TouchArea { mouse-cursor: pointer; clicked => { root.pressed(); } }
 }
 
 // Draw the current value directly. During session approval a delayed check
@@ -86,7 +87,6 @@ export component Choice inherits Rectangle {
         color: #e4e3ec;
         vertical-alignment: center;
     }
-    hit := TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == " " {
@@ -96,6 +96,7 @@ export component Choice inherits Rectangle {
             return reject;
         }
     }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
 }
 export component Body inherits Text {
     font-size: 14px;

@@ -58,6 +58,21 @@ fn check_toolbar(app: &App) {
     }
 }
 
+// Exercise the hit target itself. Calling the callback directly misses
+// regressions where the keyboard focus scope consumes the first press.
+fn click(app: &App, x: f32, y: f32) {
+    use slint::platform::{PointerEventButton, WindowEvent::*};
+    let position = slint::LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    for event in [
+        PointerMoved { position },
+        PointerPressed { position, button },
+        PointerReleased { position, button },
+    ] {
+        app.window().dispatch_event(event);
+    }
+}
+
 /// Exercise the actual Slint event handlers on the synthetic image. Lose and
 /// regain focus in one turn, while a key is held. No OS input is generated.
 fn exercise_focus(app: &App) {
@@ -175,7 +190,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 match tick {
                     2 => {
                         snapshot(&viewer, "home");
-                        viewer.set_page(2);
+                        // Sidebar: 12 px padding, 58 px header, 6 px gaps
+                        // and three 40 px actions. Coordinates are logical.
+                        click(&viewer, 64., 188.);
+                        assert_eq!(viewer.get_page(), 2, "first click must activate Settings");
                     }
                     3 => {
                         snapshot(&viewer, "settings");
