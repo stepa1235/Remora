@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Remora
+Comment=Share and control desktops with permission
+Comment[ru]=Просмотр экрана и управление с разрешения владельца
+Exec=remora
+Icon=remora
+Terminal=false
+Categories=Network;RemoteAccess;

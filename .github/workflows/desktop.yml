@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -42,7 +42,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake nasm pkg-config \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev \
-            libfontconfig1-dev libxcb1-dev libx11-dev xauth xvfb fonts-dejavu-core
+            libfontconfig1-dev libxcb1-dev libx11-dev xauth xvfb fonts-dejavu-core \
+            rpm rpm2cpio cpio librsvg2-bin squashfs-tools desktop-file-utils
 
       - name: Select stable Rust
         run: |
@@ -116,13 +117,47 @@ jobs:
       - name: Stage Linux files with executable permissions
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
-          tar -czf dist/remora-linux-x86_64.tar.gz LICENSE README.md TESTING.md assets/remora.svg \
-            -C target/${{ matrix.target }}/release remora
+          bin=target/${{ matrix.target }}/release/remora
+          python3 packaging/portable.py --linux "$bin" --out dist
+          python3 packaging/linux/deb-rpm/build.py "$bin" dist
+          packaging/linux/appimage/build.sh "$bin" dist
+          mkdir -p "$RUNNER_TEMP/portable"
+          tar -xzf dist/Remora-*-linux-x86_64.tar.gz -C "$RUNNER_TEMP/portable"
+          export HOME="$RUNNER_TEMP/test home"
+          "$RUNNER_TEMP"/portable/Remora-*/install-linux.sh
+          cmp "$bin" "$HOME/.local/bin/remora"
+          desktop-file-validate "$HOME/.local/share/applications/remora.desktop"
+          (cd dist && sha256sum ./*.tar.gz ./*.AppImage ./*.rpm ./*.deb > SHA256SUMS)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: remora-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-packages:
+    needs: desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: remora-x86_64-pc-windows-msvc
+          path: client
+      - name: Package the tested Windows binary without running it
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends msitools wixl
+          python3 packaging/portable.py --windows client/windows/remora.exe --out dist
+          python3 packaging/windows/build-msi.py client/windows/remora.exe --out-dir dist
+          (cd dist && sha256sum ./*.zip ./*.msi > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remora-windows-packages
           path: dist/
           if-no-files-found: error
           retention-days: 14
