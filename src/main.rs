@@ -4,10 +4,12 @@
 )]
 mod audio;
 mod capture;
+mod directory;
 mod events;
 #[cfg(any(test, feature = "smoke"))]
 mod fixture;
 mod input;
+mod invite;
 #[cfg(all(target_os = "linux", not(feature = "smoke")))]
 mod linux_capture;
 mod media;
@@ -29,7 +31,7 @@ mod wire;
 use settings::Settings;
 use slint::ComponentHandle;
 
-slint::slint! { #[edition = "1.19"] export { App } from "src/app.slint"; }
+slint::slint! { #[edition = "1.19"] export { App, ShareKind } from "src/app.slint"; }
 
 #[cfg(target_os = "linux")]
 mod tray {
@@ -210,6 +212,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ui.run()?;
     }
+    #[cfg(not(feature = "smoke"))]
+    directory::finish_revocations();
     Ok(())
 }
 

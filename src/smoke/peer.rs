@@ -15,7 +15,7 @@ pub fn run(host: bool, prefer_nvenc: bool) -> Result<(), Box<dyn std::error::Err
     ui.set_hardware(prefer_nvenc);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.show()?;
-    ui.invoke_start(host, "127.0.0.1".into());
+    ui.invoke_start(host, "127.0.0.1".into(), ShareKind::Ip);
     let (permit, approved) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut line = String::new();

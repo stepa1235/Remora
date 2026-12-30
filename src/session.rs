@@ -1,6 +1,7 @@
 use crate::{
-    App,
+    App, ShareKind, directory,
     events::{Event, Queue},
+    invite::Invitation,
     media,
     picture::Profile,
     wire,
@@ -33,6 +34,7 @@ pub struct Grants {
 pub struct Options {
     pub profile: Profile,
     pub prefer_nvenc: bool,
+    pub portal: bool,
 }
 
 /// New object per session. A late task from the previous peer cannot
@@ -120,9 +122,9 @@ impl State {
     }
 }
 
-fn endpoint(address: &str) -> io::Result<SocketAddr> {
-    let address = address.trim();
-    let ip: IpAddr = address.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+fn endpoint(address: &str) -> io::Result<(SocketAddr, Option<Invitation>)> {
+    let (ip, invitation) = Invitation::parse(address)?;
+    let ip = ip.to_canonical();
     if ip.is_multicast()
         || ip.is_unspecified()
         || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
@@ -130,7 +132,7 @@ fn endpoint(address: &str) -> io::Result<SocketAddr> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(SocketAddr::new(ip, PORT))
+    Ok((SocketAddr::new(ip, PORT), invitation))
 }
 
 fn listen_v6(address: SocketAddr) -> io::Result<TcpListener> {
@@ -225,10 +227,57 @@ fn connect_ip(c: &State, address: SocketAddr) -> io::Result<TcpStream> {
     Ok(socket.into())
 }
 
-fn connect(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<TcpStream> {
-    if !host {
-        return connect_ip(c, endpoint(address)?);
+enum Request {
+    Listen(ShareKind),
+    Connect(SocketAddr, Option<Invitation>),
+    Lookup(directory::Id),
+}
+
+impl Request {
+    fn method(&self) -> ShareKind {
+        match self {
+            Self::Listen(kind) => *kind,
+            Self::Connect(_, Some(_)) => ShareKind::Link,
+            Self::Connect(_, None) => ShareKind::Ip,
+            Self::Lookup(_) => ShareKind::Id,
+        }
     }
+}
+
+// Stop must release the listening socket promptly even during a slow DNS or
+// TLS handshake. An abandoned registration is revoked when its worker returns.
+fn directory_call<T: Send + 'static>(
+    c: &Arc<State>,
+    task: impl FnOnce(&AtomicBool) -> Result<T, directory::Issue> + Send + 'static,
+) -> io::Result<T> {
+    c.check()?;
+    let (tx, rx) = bounded(1);
+    let worker = c.clone();
+    thread::Builder::new()
+        .name("remora-id".into())
+        .spawn(move || {
+            let _ = tx.send(task(&worker.stop));
+        })?;
+    loop {
+        c.check()?;
+        match rx.recv_timeout(REQUEST_POLL) {
+            Ok(reply) => {
+                c.check()?;
+                return reply.map_err(io::Error::other);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other(directory::Issue::Offline));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn listen(
+    ui: &Weak<App>,
+    c: &Arc<State>,
+    method: ShareKind,
+) -> io::Result<(TcpStream, Option<Invitation>)> {
     c.check()?;
     let v4 = if cfg!(feature = "smoke") {
         Ipv4Addr::LOCALHOST
@@ -244,34 +293,77 @@ fn connect(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<T
         listener.set_nonblocking(true)?;
         Ok(listener)
     });
-    let ipv6 = listen_v6(SocketAddr::from((v6, PORT)));
+    let ipv6 = if method == ShareKind::Id {
+        Err(io::ErrorKind::Unsupported.into())
+    } else {
+        listen_v6(SocketAddr::from((v6, PORT)))
+    };
     let (primary, secondary, families) = match (ipv4, ipv6) {
         (Ok(v4), Ok(v6)) => (v4, Some(v6), "IPv4  ·  IPv6"),
         (Ok(v4), Err(_)) => (v4, None, "IPv4"),
         (Err(_), Ok(v6)) => (v6, None, "IPv6"),
         (Err(e), Err(_)) => return Err(e),
     };
+    // Publish only the address families for which bind actually succeeded.
+    // All listed links belong to the same single pending connection.
+    let registration = if method == ShareKind::Id {
+        Some(directory_call(c, directory::create)?)
+    } else {
+        None
+    };
+    let invitation = match &registration {
+        Some(slot) => Some(slot.ticket.clone()),
+        None if method == ShareKind::Link => Some(Invitation::new()?),
+        None => None,
+    };
+    let display_key = if method == ShareKind::Link {
+        invitation.clone()
+    } else {
+        None
+    };
+    let display_id = registration
+        .as_ref()
+        .map(|slot| slot.id.as_str().to_owned());
+    c.check()?;
     ui.upgrade_in_event_loop(move |app| {
         app.set_families(families.into());
-        let reachable: Vec<_> = app
+        if let Some(id) = display_id {
+            app.set_listen_targets(std::rc::Rc::new(slint::VecModel::from(vec![id.into()])).into());
+            return;
+        }
+        let reachable: Vec<slint::SharedString> = app
             .get_addresses()
             .iter()
-            .filter(|s| {
-                s.parse::<IpAddr>()
-                    .is_ok_and(|ip| families.contains(if ip.is_ipv4() { "IPv4" } else { "IPv6" }))
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .filter(|ip| families.contains(if ip.is_ipv4() { "IPv4" } else { "IPv6" }))
+            .map(|ip| match &display_key {
+                Some(key) => key.link(ip).into(),
+                None => ip.to_string().into(),
             })
             .collect();
-        app.set_addresses(std::rc::Rc::new(slint::VecModel::from(reachable)).into());
+        app.set_listen_targets(std::rc::Rc::new(slint::VecModel::from(reachable)).into());
     })
     .map_err(io::Error::other)?;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(120) {
+    let mut deadline = Instant::now() + Duration::from_secs(120);
+    let mut used = false;
+    while Instant::now() < deadline {
         c.check()?;
+        if !used && registration.as_ref().is_some_and(|slot| slot.used()) {
+            used = true;
+            // Claim precedes connect. The guest still needs its full TCP
+            // timeout, but the ID is no longer valid for another request.
+            deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(6));
+            ui.upgrade_in_event_loop(|app| {
+                app.set_request_arrived(true);
+                app.set_listen_targets(Default::default());
+            })
+            .map_err(io::Error::other)?;
+        }
         for listener in std::iter::once(&primary).chain(secondary.as_ref()) {
             match listener.accept() {
                 Ok((s, _)) => {
                     s.set_nonblocking(false)?;
-                    return Ok(s);
+                    return Ok((s, invitation));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e),
@@ -279,16 +371,41 @@ fn connect(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<T
         }
         let _ = c.wake.recv_timeout(REQUEST_POLL);
     }
-    Err(io::ErrorKind::TimedOut.into())
+    if used {
+        Err(io::Error::other(directory::Issue::Consumed))
+    } else {
+        Err(io::ErrorKind::TimedOut.into())
+    }
 }
 
-fn run(ui: &Weak<App>, c: &State, address: &str, host: bool) -> io::Result<()> {
-    let socket = connect(ui, c, address, host)?;
+fn run(ui: &Weak<App>, c: &Arc<State>, request: Request) -> io::Result<()> {
+    let host = matches!(request, Request::Listen(_));
+    let (socket, invitation) = match request {
+        Request::Listen(method) => listen(ui, c, method)?,
+        Request::Connect(peer, invitation) => (connect_ip(c, peer)?, invitation),
+        Request::Lookup(id) => {
+            let found = directory_call(c, move |stop| directory::claim(id, stop))?;
+            let endpoint = SocketAddr::from((found.address, PORT));
+            (
+                connect_ip(c, endpoint)
+                    .map_err(|_| io::Error::other(directory::Issue::Consumed))?,
+                Some(found.ticket),
+            )
+        }
+    };
     let peer = socket.peer_addr()?.ip();
     c.attach(&socket)?;
+    if host {
+        ui.upgrade_in_event_loop(|app| {
+            app.set_request_arrived(true);
+            app.set_listen_targets(Default::default());
+        })
+        .map_err(io::Error::other)?;
+    }
     socket.set_read_timeout(Some(Duration::from_secs(10)))?;
     socket.set_write_timeout(Some(Duration::from_secs(6)))?;
-    let (mut wire, code) = wire::handshake(socket.try_clone()?, host)?;
+    let (mut wire, code) = wire::handshake(socket.try_clone()?, host, invitation.as_ref())?;
+    drop(invitation);
     c.check()?;
     ui.upgrade_in_event_loop(move |app| {
         app.set_peer(peer.to_string().into());
@@ -353,8 +470,8 @@ fn wait_for_approval(
 fn error_text(ru: bool, kind: io::ErrorKind) -> &'static str {
     let text = match kind {
         io::ErrorKind::InvalidInput => (
-            "Проверьте IP-адрес и параметры сеанса.",
-            "Check the IP address and session options.",
+            "Проверьте ID, IP-адрес или одноразовую ссылку.",
+            "Check the ID, IP address or one-time link.",
         ),
         io::ErrorKind::AddrInUse => (
             "Порт 48952 занят другим приложением.",
@@ -394,26 +511,40 @@ fn error_text(ru: bool, kind: io::ErrorKind) -> &'static str {
 }
 
 pub fn install(ui: &App) {
+    let portal = crate::picture::prefer_portal();
+    ui.set_portal_mode(portal);
     let current = Arc::new(Mutex::new(Arc::new(State::new(Options::default()))));
     let quitting = Arc::new(AtomicBool::new(false));
     let pending_quit = quitting.clone();
     let start = current.clone();
     let weak = ui.as_weak();
-    ui.on_start(move |host, address| {
+    ui.on_start(move |host, address, kind| {
         let Some(app) = weak.upgrade() else { return };
         if app.get_stage() != 0 {
             return;
         }
-        if !host && endpoint(&address).is_err() {
-            app.set_message(error_text(app.get_ru(), io::ErrorKind::InvalidInput).into());
-            return;
-        }
+        let request = if host {
+            Request::Listen(kind)
+        } else if let Some(id) = directory::Id::parse(&address) {
+            Request::Lookup(id)
+        } else {
+            let Ok((peer, key)) = endpoint(&address) else {
+                app.set_message(error_text(app.get_ru(), io::ErrorKind::InvalidInput).into());
+                return;
+            };
+            Request::Connect(peer, key)
+        };
+        let method = request.method();
         let c = Arc::new(State::new(Options {
             profile: Profile::from_index(app.get_profile()),
             prefer_nvenc: app.get_hardware(),
+            portal: host && portal,
         }));
         *start.lock().unwrap() = c.clone();
         app.set_host(host);
+        app.set_method(method);
+        app.set_request_arrived(false);
+        app.set_listen_targets(Default::default());
         app.set_families("".into());
         app.set_grant(false);
         app.set_sound_grant(false);
@@ -427,11 +558,12 @@ pub fn install(ui: &App) {
         let ui = weak.clone();
         let pending_quit = pending_quit.clone();
         thread::spawn(move || {
-            let result = run(&ui, &c, &address, host);
+            let result = run(&ui, &c, request);
             c.shutdown();
             let error = c.error.lock().unwrap().take().or_else(|| result.err());
             let cancelled = c.user_cancelled.load(Ordering::Acquire);
             let _ = ui.upgrade_in_event_loop(move |app| {
+                let compared = app.get_stage() >= 2;
                 app.set_interactive(false);
                 app.set_grant(false);
                 app.set_sound_grant(false);
@@ -441,6 +573,9 @@ pub fn install(ui: &App) {
                     app.set_expanded(false);
                 }
                 app.set_stage(0);
+                app.set_listen_targets(Default::default());
+                app.set_method(ShareKind::Ip);
+                app.set_request_arrived(false);
                 app.set_frame(Default::default());
                 app.set_peer("".into());
                 app.set_code("".into());
@@ -457,7 +592,31 @@ pub fn install(ui: &App) {
                     ) {
                         eprintln!("Session ended: {e}");
                     }
-                    app.set_message(error_text(app.get_ru(), e.kind()).into());
+                    let message = if let Some(issue) = e
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<directory::Issue>())
+                    {
+                        issue.text(app.get_ru())
+                    } else if method == ShareKind::Link
+                        && !compared
+                        && e.kind() == io::ErrorKind::InvalidData
+                    {
+                        match (host, app.get_ru()) {
+                            (true, true) => {
+                                "Ссылка не подошла. Создайте новую и передайте её собеседнику."
+                            }
+                            (true, false) => "The link did not match. Create and share a new one.",
+                            (false, true) => {
+                                "Ссылка не подходит для этого сеанса. Попросите новую ссылку."
+                            }
+                            (false, false) => {
+                                "This link does not match the session. Ask for a new one."
+                            }
+                        }
+                    } else {
+                        error_text(app.get_ru(), e.kind())
+                    };
+                    app.set_message(message.into());
                 }
             });
         });
@@ -472,7 +631,7 @@ pub fn install(ui: &App) {
             let mut decision = slot.grant.lock().unwrap();
             if decision.is_none() && slot.check().is_ok() {
                 *decision = Some(Grants {
-                    control: app.get_host() && app.get_grant(),
+                    control: app.get_host() && !slot.options.portal && app.get_grant(),
                     audio: app.get_host() && app.get_sound_grant(),
                 });
                 app.set_stage(3);
@@ -573,6 +732,34 @@ pub fn install(ui: &App) {
 mod tests {
     use super::*;
     #[test]
+    fn cancelling_id_lookup_releases_listener_before_worker_finishes() {
+        let c = Arc::new(State::new(Options::default()));
+        let state = c.clone();
+        let (ready, pending) = bounded(1);
+        let (release, stalled) = bounded(1);
+        let (done, completion) = bounded(1);
+        let worker = thread::spawn(move || {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let result = directory_call(&state, move |stop| {
+                ready.send(address).unwrap();
+                let _ = stalled.recv_timeout(Duration::from_secs(8));
+                assert!(stop.load(Ordering::Acquire));
+                Ok(())
+            });
+            drop(listener);
+            done.send(result).unwrap();
+        });
+        let address = pending.recv_timeout(Duration::from_secs(3)).unwrap();
+        c.cancel();
+        let result = completion.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let _reopened = TcpListener::bind(address).unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn addresses_are_numeric_unicast_only() {
         for value in [
             "",
@@ -585,8 +772,18 @@ mod tests {
         ] {
             assert!(endpoint(value).is_err());
         }
-        assert!(endpoint(" ::1 ").unwrap().is_ipv6());
-        assert_eq!(endpoint("127.0.0.1").unwrap().port(), PORT);
+        assert!(endpoint(" ::1 ").unwrap().0.is_ipv6());
+        assert_eq!(endpoint("127.0.0.1").unwrap().0.port(), PORT);
+        let key = Invitation::new().unwrap();
+        for value in [
+            "::",
+            "::ffff:0.0.0.0",
+            "224.1.1.1",
+            "ff02::1",
+            "255.255.255.255",
+        ] {
+            assert!(endpoint(&key.link(value.parse().unwrap())).is_err());
+        }
     }
 
     #[test]

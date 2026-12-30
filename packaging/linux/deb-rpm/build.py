@@ -149,7 +149,7 @@ Priority: optional
 Homepage: {URL}
 Installed-Size: {size}
 Depends: {deps}
-Recommends: pulseaudio-utils
+Recommends: pulseaudio-utils, pipewire, xdg-desktop-portal
 Description: Remote desktop with per-session approval
  Direct screen sharing with optional system sound and input control.
 """)
@@ -186,7 +186,7 @@ URL: {URL}
 BuildArch: x86_64
 AutoReqProv: no
 Requires: {', '.join(deps)}
-Recommends: /usr/bin/parec, /usr/bin/pacat
+Recommends: /usr/bin/parec, /usr/bin/pacat, pipewire, xdg-desktop-portal
 
 %description
 Direct screen sharing with optional system sound and input control.

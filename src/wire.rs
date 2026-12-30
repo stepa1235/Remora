@@ -20,12 +20,23 @@ fn invalid(error: snow::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-pub fn handshake(mut socket: TcpStream, host: bool) -> io::Result<(Wire, String)> {
+pub fn handshake(
+    mut socket: TcpStream,
+    host: bool,
+    invitation: Option<&crate::invite::Invitation>,
+) -> io::Result<(Wire, String)> {
     socket.set_nodelay(true)?;
-    let params = "Noise_XX_25519_ChaChaPoly_BLAKE2s"
-        .parse()
-        .map_err(invalid)?;
-    let builder = snow::Builder::new(params);
+    // Keep direct sessions compatible. Invitation sessions use the library's
+    // standard XXpsk2 pattern, never a plaintext token or a fallback to XX.
+    let suite = if invitation.is_some() {
+        "Noise_XXpsk2_25519_ChaChaPoly_BLAKE2s"
+    } else {
+        "Noise_XX_25519_ChaChaPoly_BLAKE2s"
+    };
+    let mut builder = snow::Builder::new(suite.parse().map_err(invalid)?);
+    if let Some(link) = invitation {
+        builder = builder.psk(2, link.key()).map_err(invalid)?;
+    }
     let key = builder.generate_keypair().map_err(invalid)?;
     let builder = builder
         .local_private_key(&key.private)
@@ -39,11 +50,15 @@ pub fn handshake(mut socket: TcpStream, host: bool) -> io::Result<(Wire, String)
     }
     .map_err(invalid)?;
 
-    // XX without application payloads has fixed record sizes for this suite.
+    // In PSK mode the first empty payload also carries an authentication tag.
     let mut record = [0; 128];
-    for size in [32, 96, 64] {
+    let first = if invitation.is_some() { 32 + TAG } else { 32 };
+    for size in [first, 96, 64] {
         if state.is_my_turn() {
             let n = state.write_message(&[], &mut record).map_err(invalid)?;
+            if n != size {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             socket.write_all(&record[..n])?;
         } else {
             socket.read_exact(&mut record[..size])?;
@@ -171,7 +186,62 @@ mod tests {
         let timeout = Some(Duration::from_secs(5));
         stream.set_read_timeout(timeout).unwrap();
         stream.set_write_timeout(timeout).unwrap();
-        handshake(stream, host).unwrap()
+        handshake(stream, host, None).unwrap()
+    }
+
+    #[test]
+    fn invitation_codes_match_only_with_the_current_key() {
+        use crate::invite::Invitation;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let old = Invitation::new().unwrap();
+        for valid in [true, false] {
+            let current = Invitation::new().unwrap();
+            let presented = if valid { current.clone() } else { old.clone() };
+            let connect = |stream: TcpStream, host, key: &Invitation| {
+                let timeout = Some(Duration::from_secs(3));
+                stream.set_read_timeout(timeout).unwrap();
+                stream.set_write_timeout(timeout).unwrap();
+                handshake(stream, host, Some(key)).map(|(_, code)| code)
+            };
+            thread::scope(|s| {
+                let host = s.spawn(|| connect(listener.accept().unwrap().0, true, &current));
+                let viewer = connect(TcpStream::connect(addr).unwrap(), false, &presented);
+                let owner = host.join().unwrap();
+                if valid {
+                    assert_eq!(owner.unwrap(), viewer.unwrap());
+                } else {
+                    assert_eq!(viewer.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    assert!(owner.is_err());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn an_invitation_cannot_silently_downgrade_to_direct() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            handshake(stream, true, None).is_err()
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(
+            handshake(
+                client,
+                false,
+                Some(&crate::invite::Invitation::new().unwrap())
+            )
+            .is_err()
+        );
+        assert!(host.join().unwrap());
     }
 
     #[test]

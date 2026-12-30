@@ -3,6 +3,39 @@ import { LineEdit, ComboBox, Palette, ScrollView } from "std-widgets.slint";
 import { Action, Body, Choice, Heading } from "widgets.slint";
 import { Viewer } from "viewer.slint";
 
+export enum ShareKind { ip, link, id }
+
+component CopyTarget inherits HorizontalLayout {
+    in property <string> value;
+    in property <bool> ru;
+    in property <bool> prominent;
+    private property <bool> copied;
+    height: root.prominent ? 52px : 40px;
+    spacing: 10px;
+    field := LineEdit {
+        text: root.value;
+        font-size: root.prominent ? 24px : 14px;
+        read-only: true;
+        changed has-focus => { if self.has-focus { self.select-all(); } }
+    }
+    Action {
+        selected: true;
+        centered: true;
+        width: 144px;
+        label: root.copied ? (root.ru ? "Скопировано" : "Copied") : (root.ru ? "Копировать" : "Copy");
+        pressed => {
+            field.select-all();
+            field.copy();
+            root.copied = true;
+        }
+    }
+    Timer {
+        running: root.copied;
+        interval: 1800ms;
+        triggered => { root.copied = false; }
+    }
+}
+
 export component App inherits Window {
     init => { Palette.color-scheme = ColorScheme.dark; }
     title: "Remora";
@@ -19,13 +52,14 @@ export component App inherits Window {
     in property <string> families;
     private property <int> remaining;
     Timer {
-        running: root.remaining > 0 && ((root.stage == 1 && root.host) || root.stage == 2 || root.stage == 3);
+        running: root.remaining > 0 && ((root.stage == 1 && root.host && root.families != "" && !root.request-arrived) || root.stage == 2 || root.stage == 3 || root.stage == 5);
         interval: 1s;
         triggered => { root.remaining -= 1; }
     }
     changed stage => {
         if stage == 1 { root.remaining = 120; }
         if stage == 2 { root.remaining = 60; }
+        if stage == 5 { root.remaining = root.host ? 60 : 75; }
         if stage == 4 { root.tools-open = root.panel != 2; }
     }
     in-out property <bool> startup;
@@ -57,6 +91,12 @@ export component App inherits Window {
         triggered => { root.check-updates(false); }
     }
     in property <[string]> addresses;
+    in property <[string]> listen-targets;
+    in property <ShareKind> method;
+    out property <bool> by-link: method == ShareKind.link;
+    out property <bool> by-id: method == ShareKind.id;
+    in property <bool> request-arrived;
+    in property <bool> portal-mode;
     callback refresh();
     callback sound-action();
     callback stop-control();
@@ -68,7 +108,7 @@ export component App inherits Window {
     in property <string> message;
     in property <string> peer;
     in property <image> frame;
-    callback start(bool,string);
+    callback start(bool,string,ShareKind);
     callback stop();
     callback confirm();
     in-out property <bool> grant;
@@ -127,12 +167,12 @@ export component App inherits Window {
                 padding: 34px;
                 spacing: 14px;
                 Heading { text: ru ? "Подключиться" : "Connect"; font-size: 24px; }
-                Body { text: ru ? "Введите IPv4 или IPv6 удалённого компьютера." : "Enter the other computer’s IPv4 or IPv6 address."; }
+                Body { text: ru ? "Введите ID, IP-адрес или одноразовую ссылку." : "Enter an ID, IP address or one-time link."; }
                 HorizontalLayout {
                     height: 42px;
                     spacing: 10px;
-                    address := LineEdit { placeholder-text: "192.168.1.10"; accepted => { root.start(false,self.text); } }
-                    Action { label: ru ? "Подключиться" : "Connect"; width: 156px; primary: true; pressed => { root.start(false,address.text); } }
+                    address := LineEdit { placeholder-text: "RM-7K2X-9F4A"; accepted => { root.start(false,self.text,ShareKind.ip); } }
+                    Action { label: ru ? "Подключиться" : "Connect"; width: 156px; primary: true; pressed => { root.start(false,address.text,ShareKind.ip); } }
                 }
                 if root.message != "" : Body { color: #ffadaa; text: root.message; }
                 Rectangle { height: 14px; }
@@ -143,8 +183,13 @@ export component App inherits Window {
                 HorizontalLayout {
                     height: 42px;
                     spacing: 8px;
-                    Action { primary: true; width: 214px; label: ru ? "Принимать запросы" : "Listen for requests"; pressed => { root.refresh(); root.start(true,""); } }
-                    Action { label: ru ? "Мои адреса" : "My addresses"; pressed => { root.refresh(); page = 1; } }
+                    Action { primary: true; label: ru ? "Получить ID" : "Get an ID"; pressed => { root.start(true,"",ShareKind.id); } }
+                    Action { selected: true; centered: true; label: ru ? "Создать ссылку" : "Create a link"; pressed => { root.refresh(); root.start(true,"",ShareKind.link); } }
+                    Action { selected: true; centered: true; label: ru ? "Принимать по IP" : "Listen by IP"; pressed => { root.refresh(); root.start(true,"",ShareKind.ip); } }
+                }
+                Body {
+                    font-size: 13px;
+                    text: ru ? "Сервер передаст ваш внешний IPv4 первому, кто введёт ваш ID." : "The server shares your public IPv4 with the first person to enter your ID.";
                 }
                 Rectangle { vertical-stretch: 1; }
                 Body { text: "P2P   ·   TCP 48952   ·   " + root.profile-text; color: #908b9f; font-size: 13px; }
@@ -157,10 +202,7 @@ export component App inherits Window {
                 ScrollView {
                     VerticalLayout {
                         spacing: 8px;
-                        for ip in root.addresses : LineEdit {
-                            text: ip; read-only: true;
-                            changed has-focus => { if self.has-focus {self.select-all();} }
-                        }
+                        for ip in root.addresses : CopyTarget { value: ip; ru: root.ru; }
                         if root.addresses.length == 0 : Body { text: ru ? "Нет адресов для подключения" : "No available addresses"; }
                         Rectangle { vertical-stretch: 1; }
                     }
@@ -287,33 +329,58 @@ export component App inherits Window {
         padding: 32px;
         spacing: 12px;
         Heading {
-            text: stage == 1 ? (host ? (ru ? "Ожидание запроса" : "Listening for requests") : (ru ? "Подключение…" : "Connecting…")) :
+            text: stage == 1 && root.request-arrived ? (ru ? "Запрос получен" : "Request received") :
+                  stage == 1 && host && root.by-id ? (ru ? "Одноразовый ID" : "One-time ID") :
+                  stage == 1 && host && root.by-link ? (ru ? "Одноразовая ссылка" : "One-time link") :
+                  stage == 1 ? (host ? (ru ? "Ожидание запроса" : "Listening for requests") : (ru ? "Подключение…" : "Connecting…")) :
                   stage == 2 ? (ru ? "Сверьте код по голосовой связи" : "Compare the code over a voice call") :
                   stage == 3 ? (ru ? "Ждём подтверждения" : "Waiting for approval") :
+                  stage == 5 ? (host ? (ru ? "Выберите экран" : "Choose a screen") : (ru ? "Собеседник выбирает экран" : "Waiting for screen selection")) :
                   (ru ? "●  Идёт показ экрана" : "●  Sharing screen");
         }
-        if stage == 1 && host : Body {
-            text: (root.families == "" ? (ru ? "Открываем порт…" : "Opening port…") : root.families + "  ·  TCP 48952") + "   ·   " +
-                (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining");
+        if stage == 1 && host && !root.request-arrived : Body {
+            text: root.families == "" ?
+                (root.by-id ? (ru ? "Получаем ID…" : "Requesting an ID…") : (ru ? "Открываем порт…" : "Opening port…")) :
+                root.families + "  ·  TCP 48952   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining");
             color: #c5b6eb;
         }
-        if stage == 1 && host : Body { text: ru ? "Передайте собеседнику доступный ему IP-адрес. Вы сможете отклонить запрос." : "Share a reachable IP address. You can decline the incoming request."; }
+        if stage == 1 && host && !root.request-arrived : Body {
+            text: root.by-id ?
+                (ru ? "Передайте ID собеседнику. Он действует до первого запроса. Для сеанса нужен прямой доступ к вашему компьютеру." :
+                    "Share this ID with your peer. It expires on the first request. Your peer needs a direct route to this computer.") :
+                root.by-link ?
+                (ru ? "Передайте одну ссылку тому, кому доверяете. Она содержит ваш IP. После первого запроса все ссылки перестанут действовать." :
+                    "Send one link to someone you trust. It contains your IP address. All links expire on the first request.") :
+                (ru ? "Передайте собеседнику доступный ему IP-адрес. Вы сможете отклонить запрос." : "Share a reachable IP address. You can decline the incoming request.");
+        }
+        if stage == 1 && host && request-arrived : Body {
+            text: root.by-id ? (ru ? "ID использован. Ждём прямого соединения…" : "ID used. Waiting for the direct connection…") :
+                (ru ? "Устанавливаем защищённое соединение…" : "Establishing a secure connection…");
+        }
+        if stage == 1 && !host && root.by-id : Body { text: ru ? "Ищем компьютер по ID и устанавливаем прямое соединение…" : "Looking up the ID and establishing a direct connection…"; }
         if stage == 1 && host : ScrollView {
             VerticalLayout {
                 spacing: 8px;
-                for ip in root.addresses : LineEdit {
-                    text: ip; read-only: true;
-                    changed has-focus => { if self.has-focus {self.select-all();} }
+                for target in root.listen-targets : CopyTarget { value: target; ru: root.ru; prominent: root.by-id; }
+                if !root.request-arrived && root.families != "" && root.listen-targets.length == 0 : Body {
+                    text: ru ? "Нет подходящих адресов. Проверьте сеть и повторите попытку." : "No usable addresses. Check your network and try again.";
                 }
                 Rectangle { vertical-stretch: 1; }
             }
         }
         if stage > 1 : Body {
-            text: root.peer + (stage == 2 || stage == 3 ? "   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining") : "");
+            text: root.peer + (stage == 2 || stage == 3 || stage == 5 ? "   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining") : "");
         }
         if stage == 2 || stage == 3 : Heading { text: root.code; color: #be9bff; font-size: 34px; letter-spacing: 3px; }
         if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит экран и курсор. Отклоните запрос, если код отличается или вы не знаете собеседника." : "Your peer will see your screen and cursor. Reject unfamiliar peers and mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
-        if stage == 2 && host : Choice {
+        if stage == 2 && host && root.portal-mode : Body {
+            color: #c5b6eb;
+            text: ru ? "После подтверждения выберите монитор в системном окне. Доступен только просмотр." : "After approval, select a monitor in the system dialog. View only.";
+        }
+        if stage == 5 && host : Body {
+            text: ru ? "В системном окне выберите монитор для показа. Отмена завершит сеанс." : "Select a monitor in the system dialog. Cancelling ends the session.";
+        }
+        if stage == 2 && host && !root.portal-mode : Choice {
             text: ru ? "Разрешить мышь и клавиатуру на этот сеанс" : "Allow mouse and keyboard for this session";
             checked <=> root.grant;
         }

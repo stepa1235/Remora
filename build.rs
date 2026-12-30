@@ -101,6 +101,21 @@ fn compile(out: &Path) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var_os("CARGO_FEATURE_SMOKE").is_none()
+    {
+        println!("cargo:rerun-if-changed=src/linux_capture/pipewire.c");
+        let headers = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("libpipewire-0.3")
+            .expect("install the PipeWire and SPA development headers");
+        cc::Build::new()
+            .file("src/linux_capture/pipewire.c")
+            .includes(headers.include_paths)
+            .flag("-std=gnu11")
+            .flag("-fno-strict-aliasing")
+            .compile("remora_pipewire");
+    }
     println!("cargo:rerun-if-env-changed=WINDRES");
     for name in ["remora.svg", "remora.rc", "remora.manifest"] {
         println!("cargo:rerun-if-changed=assets/{name}");

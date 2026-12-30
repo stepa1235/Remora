@@ -1,0 +1,36 @@
+[Unit]
+Description=Remora temporary connection directory
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/opt/remora/remora-directory
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5s
+Environment=GOMEMLIMIT=64MiB GOMAXPROCS=2
+MemoryMax=128M
+TasksMax=48
+LimitNOFILE=1024
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

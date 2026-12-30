@@ -1,5 +1,7 @@
 //! One approved session, one private display connection. Capture is pull-only:
 //! no pixel is requested when Desktop is created or between calls to next().
+pub(crate) mod pipewire;
+pub(crate) mod portal;
 mod wayland;
 mod x11;
 #[cfg(test)]
@@ -16,6 +18,45 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+
+fn wayland_session() -> bool {
+    env::var_os("WAYLAND_DISPLAY").is_some()
+        || env::var_os("WAYLAND_SOCKET").is_some()
+        || env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
+}
+
+fn uses_picker(wayland: bool, desktop: &str, wlroots: bool) -> bool {
+    // Unknown Wayland compositors may have a portal, but cannot generally
+    // grant the direct capture and virtual input protocols.
+    wayland
+        && !wlroots
+        && !desktop.split(':').any(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "hyprland" | "sway" | "river" | "wayfire" | "labwc" | "wlroots"
+            )
+        })
+}
+
+pub(crate) fn prefer_portal() -> bool {
+    uses_picker(
+        wayland_session(),
+        &env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+        env::var_os("SWAYSOCK").is_some() || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
+    )
+}
+
+#[test]
+fn desktop_selection_does_not_confuse_x11_with_wayland() {
+    for name in ["GNOME", "KDE", "ubuntu:GNOME", "COSMIC", ""] {
+        assert!(uses_picker(true, name, false));
+        assert!(!uses_picker(false, name, false));
+    }
+    for name in ["Sway", "Hyprland", "wlroots:river", "labwc"] {
+        assert!(!uses_picker(true, name, false));
+    }
+    assert!(!uses_picker(true, "", true));
+}
 
 fn unsupported(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, msg)
@@ -48,9 +89,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new() -> io::Result<Self> {
         // Never fall back to XWayland: its root window isn't the desktop.
-        let wayland = env::var_os("WAYLAND_DISPLAY").is_some()
-            || env::var_os("WAYLAND_SOCKET").is_some()
-            || env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland");
+        let wayland = wayland_session();
         let (ready, init) = mpsc::sync_channel(1);
         let (request, work) = mpsc::sync_channel(1);
         let (output, result) = mpsc::sync_channel(1);

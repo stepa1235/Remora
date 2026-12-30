@@ -19,6 +19,22 @@ env:
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
 
 jobs:
+  directory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test temporary IDs and concurrent claims
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race -count=1 ./...
+
   desktop:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
@@ -43,6 +59,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential cmake nasm pkg-config \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev \
             libfontconfig1-dev libxcb1-dev libx11-dev xauth xvfb fonts-dejavu-core \
+            libpipewire-0.3-dev libspa-0.2-dev dbus-daemon \
             rpm rpm2cpio cpio librsvg2-bin squashfs-tools desktop-file-utils
 
       - name: Select stable Rust
@@ -77,6 +94,10 @@ jobs:
           bin=target/${{ matrix.target }}/release/remora
           timeout 45s xvfb-run -a "$bin" --smoke
           timeout 45s xvfb-run -a "$bin" --smoke --control --audio
+          timeout 45s xvfb-run -a "$bin" --smoke --invite --ipv6 --audio
+          timeout 45s xvfb-run -a "$bin" --smoke --invite --reject
+          timeout 45s xvfb-run -a "$bin" --smoke --id --audio --control
+          timeout 45s xvfb-run -a "$bin" --smoke --id --early-reject
           timeout 45s xvfb-run -a "$bin" --smoke --withdraw
           timeout 45s xvfb-run -a "$bin" --smoke --early-reject
           timeout 50s xvfb-run -a python3 tests/interop.py --host "$bin" --viewer "$bin"
@@ -88,7 +109,7 @@ jobs:
         shell: pwsh
         run: |
           $bin = 'target/${{ matrix.target }}/release/remora.exe'
-          foreach ($flags in '--smoke', '--smoke --control --audio') {
+          foreach ($flags in '--smoke', '--smoke --control --audio', '--smoke --invite --audio', '--smoke --invite --reject', '--smoke --id --control') {
             $process = Start-Process -FilePath $bin -ArgumentList $flags -PassThru
             if (-not $process.WaitForExit(45000)) {
               $process.Kill()

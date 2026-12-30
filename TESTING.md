@@ -23,6 +23,20 @@ cargo test --release --locked updates::tests::official_release_feed -- --ignored
 
 Пустой список стабильных выпусков допустим. Отключите автоматическую проверку в обычной сборке и перезапустите её. Проверьте сохранение выбора и ручную проверку кнопкой «Проверить сейчас». Сборка `smoke` не выполняет запросы обновлений.
 
+## Одноразовые ID и ссылки
+
+Клиентские тесты проверяют форматы адресов, неверные и старые ссылки, отсутствие перехода на прямой режим при ошибке ключа и отмену во время сетевого запроса. Для серверных тестов нужен Go 1.24 или новее. Тесты запускают локальный обработчик, используют тестовые адреса и не обращаются к рабочему каталогу.
+
+```sh
+(cd server && go vet ./... && go test -race -count=1 ./...)
+```
+
+Отдельная команда использует официальный сервер и ваш внешний IPv4. Она создаёт два временных ID, проверяет однократное получение адреса, уведомление владельца и отзыв. При этом порт сеанса и экран остаются закрыты.
+
+```sh
+cargo test --release --locked directory::official::tests::official_temporary_id -- --ignored --exact
+```
+
 ## Сеанс с двумя окнами
 
 ```sh
@@ -32,9 +46,13 @@ cargo run --release --locked --features smoke -- --smoke --ipv6 --english --pane
 cargo run --release --locked --features smoke -- --smoke --control --audio --reject
 cargo run --release --locked --features smoke -- --smoke --early-reject
 cargo run --release --locked --features smoke -- --smoke --withdraw
+cargo run --release --locked --features smoke -- --smoke --invite --ipv6 --audio
+cargo run --release --locked --features smoke -- --smoke --invite --reject
+cargo run --release --locked --features smoke -- --smoke --id --control --audio
+cargo run --release --locked --features smoke -- --smoke --id --early-reject
 ```
 
-Сценарии проверяют просмотр без управления, совпадение кодов и отсутствие передачи до второго подтверждения. Дополнительные флаги включают синтетический ввод и Opus. Проверяются клавиша F8, отзыв разрешений без завершения видео, отказ на разных шагах и очистка кадра после остановки. Чтобы сохранить снимки окон самого теста, укажите папку в `REMORA_SNAPSHOTS`.
+В режиме smoke параметр `--id` использует каталог в памяти процесса, а `--invite` создаёт ссылку на локальный интерфейс. Сценарии проверяют просмотр без управления, совпадение кодов и отсутствие передачи до второго подтверждения. Дополнительные флаги включают синтетический ввод и Opus. Проверяются клавиша F8, отзыв разрешений без завершения видео, отказ на разных шагах и очистка кадра после остановки. Чтобы сохранить снимки окон самого теста, укажите папку в `REMORA_SNAPSHOTS`.
 
 При разрешённом управлении тест использует события окна Slint. Проверяется движение без зажатой кнопки, отпускание нажатой клавиши при потере фокуса и отсутствие событий ввода после восстановления фокуса до следующего клика.
 
@@ -74,6 +92,24 @@ env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 REMORA_TEST_XVFB=1
 binary=$(cargo test --release --locked --no-run --message-format=json | \
   python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("executable") and m["target"]["name"] == "remora"))')
 tests/wayland-headless.sh "$binary" linux_capture::wayland::headless_screencopy --ignored --exact
+```
+
+Для портала ScreenCast обычные тесты создают частную шину D-Bus. В отдельном тесте PipeWire работает с синтетическим источником 320×180 в bubblewrap. Нужны компилятор C, pkg-config, заголовки PipeWire и SPA, dbus-daemon, pw-dump, pw-link и Python 3. Используйте тестовый бинарник из предыдущего блока. Сценарий рассчитан на пути системных библиотек Arch Linux.
+
+```sh
+for format in '' --rgbx --bgra --rgba --still; do
+    tests/pipewire-screen/run.sh $format "$binary" \
+        linux_capture::pipewire::tests::isolated_video \
+        linux_capture::portal::tests::isolated_portal_video \
+        --exact --ignored --test-threads=1
+done
+```
+
+Дополнительный тест запускает два обычных клиента на разных виртуальных экранах внутри изолированной сети. Нужны bubblewrap, Xvfb, libX11, libXtst, iproute2, util-linux, компилятор C и Python 3. Проверяются совпадение кодов, отсутствие видео до двух подтверждений, копирование ссылки, изменение изображения, отзыв управления и закрытие порта.
+
+```sh
+cargo build --release --locked
+tests/x11-session/run.sh "${CARGO_TARGET_DIR:-target}/release/remora"
 ```
 
 Для звука нужны Python 3, Rust, PipeWire с модулем Pulse, WirePlumber и утилиты pactl, pacat и parec. Тест использует отдельный сервер с единственным виртуальным стереовыходом и его монитором.

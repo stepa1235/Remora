@@ -138,6 +138,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return peer::run(flag("--peer-host"), flag("--nvenc"));
     }
     let control = flag("--control");
+    let invite = flag("--invite");
+    let by_id = flag("--id");
+    assert!(!(invite && by_id));
+    let method = if by_id {
+        ShareKind::Id
+    } else if invite {
+        ShareKind::Link
+    } else {
+        ShareKind::Ip
+    };
     let audio = flag("--audio");
     let early_reject = flag("--early-reject");
     let withdraw = flag("--withdraw");
@@ -204,7 +214,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         viewer.set_checked(true);
                         viewer.set_no_releases(true);
                         viewer.set_page(3);
-                        host.invoke_start(true, "".into());
+                        if invite {
+                            host.set_addresses(
+                                std::rc::Rc::new(slint::VecModel::from(vec![ip.into()])).into(),
+                            );
+                        }
+                        host.invoke_start(true, "".into(), method);
                     }
                     5 => {
                         snapshot(&viewer, "updates");
@@ -212,7 +227,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     7 => {
                         snapshot(&host, "listen");
-                        viewer.invoke_start(false, ip.into());
+                        let address = if invite || by_id {
+                            use slint::Model;
+                            assert_eq!(host.get_by_link(), invite);
+                            assert_eq!(host.get_by_id(), by_id);
+                            host.get_listen_targets()
+                                .row_data(0)
+                                .expect("missing invitation")
+                        } else {
+                            ip.into()
+                        };
+                        viewer.invoke_start(false, address, ShareKind::Ip);
                     }
                     _ => {}
                 }
@@ -227,6 +252,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let count = audio::TEST_PACKETS.load(Ordering::Acquire);
                 match (step.load(Ordering::Relaxed), stages) {
                     (0, (2, 2)) => {
+                        use slint::Model;
+                        assert_eq!(host.get_listen_targets().row_count(), 0);
+                        assert_eq!(viewer.get_by_link(), invite);
+                        assert_eq!(viewer.get_by_id(), by_id);
                         assert_eq!(host.get_code(), viewer.get_code());
                         assert_eq!(viewer.get_code().len(), 14);
                         assert!(!host.get_grant() && !host.get_sound_grant());

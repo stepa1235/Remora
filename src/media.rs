@@ -4,7 +4,7 @@
 use crate::{
     App, audio, events,
     input::Controller,
-    picture::Source,
+    picture::{Prepared, Source},
     session::{Grants, State},
     video::{Codec, Decoder, Encoder},
     wire::{Reader, Wire, Writer},
@@ -33,6 +33,8 @@ const CONTROL_OFF: u8 = 8;
 const MAX_IN_FLIGHT: u32 = 4;
 const SHORT: Duration = Duration::from_millis(20);
 const TIMEOUT: Duration = Duration::from_secs(10);
+const PICKER_TIMEOUT: Duration = Duration::from_secs(75);
+const PICK: &[u8] = b"PICK";
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unexpected session packet")
@@ -53,6 +55,23 @@ fn number(data: &[u8]) -> io::Result<u32> {
     Ok(u32::from_be_bytes(data.try_into().map_err(|_| invalid())?))
 }
 
+fn choosing_screen(ui: &Weak<App>) -> io::Result<()> {
+    ui.upgrade_in_event_loop(|app| app.set_stage(5))
+        .map_err(io::Error::other)
+}
+
+// Neither peer may send media, input or further grants while the owner is
+// choosing a display. A disconnect should close the local dialog promptly.
+fn picker_check(socket: &TcpStream, c: &State) -> io::Result<()> {
+    c.check()?;
+    match socket.peek(&mut [0u8; 1]) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        Ok(0) => Err(disconnected()),
+        Ok(_) => Err(invalid()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn run(
     ui: &Weak<App>,
     c: &State,
@@ -62,8 +81,17 @@ pub fn run(
     mut grant: Grants,
 ) -> io::Result<()> {
     let mut device = None;
+    let mut prepared = Prepared::Direct;
     c.check()?;
     if host {
+        if c.options.portal {
+            grant.control = false;
+            wire.send(PICK)?;
+            choosing_screen(ui)?;
+            socket.set_nonblocking(true)?;
+            prepared = Prepared::select(|| picker_check(&socket, c))?;
+            socket.set_nonblocking(false)?;
+        }
         if grant.control && !cfg!(feature = "smoke") {
             device = Controller::new()
                 .map_err(|e| eprintln!("Input unavailable: {e}"))
@@ -73,7 +101,17 @@ pub fn run(
         c.check()?;
         wire.send(&[b'O', b'K', u8::from(grant.control), u8::from(grant.audio)])?;
     } else {
-        grant = approved(&wire.recv_limited(4)?)?;
+        let response = wire.recv_limited(4)?;
+        if response == PICK {
+            choosing_screen(ui)?;
+            socket.set_read_timeout(Some(PICKER_TIMEOUT))?;
+            grant = approved(&wire.recv_limited(4)?)?;
+            if grant.control {
+                return Err(invalid());
+            }
+        } else {
+            grant = approved(&response)?;
+        }
     }
     c.check()?;
     socket.set_read_timeout(Some(TIMEOUT))?;
@@ -85,7 +123,7 @@ pub fn run(
     })
     .map_err(io::Error::other)?;
     if host {
-        share(ui, c, writer, reader, grant, device)
+        share(ui, c, writer, reader, grant, device, prepared)
     } else {
         watch(ui, c, writer, reader, grant)
     }
@@ -178,6 +216,17 @@ impl Flight {
     }
 }
 
+#[cfg(all(target_os = "linux", not(feature = "smoke")))]
+pub(crate) fn monitor_permission(c: &State, check: impl Fn() -> io::Result<()>) {
+    worker(c, || {
+        loop {
+            c.check()?;
+            check()?;
+            let _ = c.wake.recv_timeout(SHORT);
+        }
+    });
+}
+
 fn share(
     ui: &Weak<App>,
     c: &State,
@@ -185,15 +234,21 @@ fn share(
     mut reader: Reader,
     grant: Grants,
     mut device: Option<Controller>,
+    prepared: Prepared,
 ) -> io::Result<()> {
     let flight = Flight::default();
     let (tx, rx) = bounded::<Vec<u8>>(5);
     let (keys, batches) = bounded(8);
+    #[cfg(all(target_os = "linux", not(feature = "smoke")))]
+    let monitor = match &prepared {
+        Prepared::Selected(session) => Some(session.monitor()),
+        Prepared::Direct => None,
+    };
     thread::scope(|s| {
         if grant.audio {
             s.spawn(|| audio_capture(ui, c, tx.clone()));
         }
-        s.spawn(|| worker(c, || capture(ui, c, &tx, &flight)));
+        s.spawn(|| worker(c, || capture(ui, c, &tx, &flight, prepared)));
         s.spawn(|| {
             worker(c, || {
                 loop {
@@ -236,6 +291,13 @@ fn share(
                 }
             })
         });
+        // Portal sessions are view only. Keep the session thread watching
+        // the grant even when none of the media workers can make progress.
+        #[cfg(all(target_os = "linux", not(feature = "smoke")))]
+        if let Some(check) = monitor {
+            monitor_permission(c, check);
+            return;
+        }
         if grant.control {
             // The input device stays on its creator thread. Dropping it
             // releases keys even if the remote end stops responding.
@@ -320,9 +382,15 @@ fn next_capture(previous: Instant, interval: Duration, now: Instant) -> Instant 
     (previous + interval).max(now)
 }
 
-fn capture(ui: &Weak<App>, c: &State, tx: &Sender<Vec<u8>>, flight: &Flight) -> io::Result<()> {
+fn capture(
+    ui: &Weak<App>,
+    c: &State,
+    tx: &Sender<Vec<u8>>,
+    flight: &Flight,
+    prepared: Prepared,
+) -> io::Result<()> {
     c.check()?;
-    let mut source = Source::new()?;
+    let mut source = Source::new(prepared)?;
     let profile = c.options.profile;
     let (_, _, fps, bitrate) = profile.target();
     let mut size = (0, 0);
@@ -334,7 +402,7 @@ fn capture(ui: &Weak<App>, c: &State, tx: &Sender<Vec<u8>>, flight: &Flight) -> 
     let first_frame = due + Duration::from_secs(3);
     loop {
         flight.wait(c, id)?;
-        let frame = match source.next() {
+        let frame = match source.next(|| c.check()) {
             // DXGI can be slow to produce the initial frame. Each short
             // wait returns here so that Stop still cancels promptly.
             #[cfg(all(target_os = "windows", not(feature = "smoke")))]
@@ -535,6 +603,29 @@ fn display(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn picker_is_cancelled_on_stop_disconnect_or_unexpected_input() {
+        use std::{io::Write, net::TcpListener};
+        for step in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let host = listener.accept().unwrap().0;
+            host.set_nonblocking(true).unwrap();
+            let state = State::new(Default::default());
+            picker_check(&host, &state).unwrap();
+            match step {
+                0 => state.shutdown(),
+                1 => drop(peer),
+                _ => peer.write_all(&[INPUT]).unwrap(),
+            }
+            let start = Instant::now();
+            while picker_check(&host, &state).is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                thread::sleep(SHORT);
+            }
+        }
+    }
+
     #[test]
     fn pacing_compensates_for_sleep_jitter_and_skips_stalls() {
         let start = Instant::now();

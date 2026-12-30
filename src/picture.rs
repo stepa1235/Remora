@@ -70,23 +70,76 @@ use crate::linux_capture::Desktop;
 #[cfg(all(not(feature = "smoke"), target_os = "windows"))]
 use crate::windows_capture::Desktop;
 
+#[cfg(all(not(feature = "smoke"), target_os = "linux"))]
+use crate::linux_capture::{pipewire::Video, portal::Session};
+
+pub fn prefer_portal() -> bool {
+    #[cfg(all(not(feature = "smoke"), target_os = "linux"))]
+    return crate::linux_capture::prefer_portal();
+    #[cfg(any(feature = "smoke", not(target_os = "linux")))]
+    false
+}
+
+// Only the permission and connected descriptor can cross threads. Create
+// the actual PipeWire stream on the worker that will read and drop it.
+#[derive(Default)]
+pub enum Prepared {
+    #[default]
+    Direct,
+    #[cfg(all(not(feature = "smoke"), target_os = "linux"))]
+    Selected(Box<Session>),
+}
+
+impl Prepared {
+    pub fn select(check: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
+        #[cfg(all(not(feature = "smoke"), target_os = "linux"))]
+        return Ok(Self::Selected(Box::new(Session::open(check)?)));
+        #[cfg(any(feature = "smoke", not(target_os = "linux")))]
+        {
+            let _ = check;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+}
+
 #[cfg(not(feature = "smoke"))]
-pub struct Source {
-    desktop: Desktop,
+pub enum Source {
+    Direct(Desktop),
+    #[cfg(target_os = "linux")]
+    Selected(Video, Box<Session>),
 }
 
 #[cfg(not(feature = "smoke"))]
 impl Source {
-    pub fn new() -> io::Result<Self> {
-        Ok(Self {
-            desktop: Desktop::new()?,
-        })
+    pub fn new(prepared: Prepared) -> io::Result<Self> {
+        match prepared {
+            Prepared::Direct => Ok(Self::Direct(Desktop::new()?)),
+            #[cfg(target_os = "linux")]
+            Prepared::Selected(mut session) => {
+                session.check()?;
+                let fd = session.fd.take().ok_or(io::ErrorKind::NotConnected)?;
+                let video = Video::new(fd, session.node, session.serial)?;
+                Ok(Self::Selected(video, session))
+            }
+        }
     }
     pub fn name(&self) -> &'static str {
-        self.desktop.backend()
+        match self {
+            Self::Direct(desktop) => desktop.backend(),
+            #[cfg(target_os = "linux")]
+            Self::Selected(..) => "Portal · PipeWire",
+        }
     }
-    pub fn next(&mut self) -> io::Result<RgbImage> {
-        self.desktop.next()
+    pub fn next(&mut self, check: impl Fn() -> io::Result<()>) -> io::Result<RgbImage> {
+        check()?;
+        match self {
+            Self::Direct(desktop) => desktop.next(),
+            #[cfg(target_os = "linux")]
+            Self::Selected(video, session) => video.capture(|| {
+                check()?;
+                session.check()
+            }),
+        }
     }
 }
 
@@ -94,7 +147,7 @@ impl Source {
 pub struct Source(u32, Option<crate::fixture::Scene>);
 #[cfg(feature = "smoke")]
 impl Source {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(_: Prepared) -> io::Result<Self> {
         let args = || std::env::args();
         let profile = if args().any(|arg| arg == "--game") {
             Some(Profile::Game)
@@ -114,7 +167,8 @@ impl Source {
     pub fn name(&self) -> &'static str {
         "Test"
     }
-    pub fn next(&mut self) -> io::Result<RgbImage> {
+    pub fn next(&mut self, check: impl Fn() -> io::Result<()>) -> io::Result<RgbImage> {
+        check()?;
         if let Some(scene) = &self.1 {
             let frame = scene.at(self.0);
             self.0 = self.0.wrapping_add(1);
