@@ -1,19 +1,22 @@
 pkgname=remora
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc='Remote desktop with per-session approval, system audio and optional control'
 arch=('x86_64')
 url='https://github.com/stepa1235/Remora'
 license=('GPL-3.0-only')
-depends=(glibc gcc-libs fontconfig libxkbcommon libxkbcommon-x11 libglvnd
+depends=(glibc libgcc libstdc++ fontconfig libxkbcommon libxkbcommon-x11 libglvnd
          wayland libx11 libxcb libxcursor libxrandr libxi libxfixes libxrender)
-makedepends=(cargo cmake nasm perl pkgconf)
+makedepends=(cargo cmake nasm perl pkgconf libpipewire)
+checkdepends=(dbus)
 optdepends=('libpulse: share and play system sound using parec and pacat'
+            'pipewire: share a selected display on Wayland'
+            'xdg-desktop-portal: system display picker on Wayland'
             'nvidia-utils: hardware H.264 encoding with NVENC')
 options=('!strip' '!debug' '!lto')
-_commit=600891d6d239ae3f1770c9d4dba5b25856fcdd5e
+_commit=148054b469f903a4b04693c81215cb926cd7f941
 source=("remora-$_commit.tar.gz::https://codeload.github.com/stepa1235/Remora/tar.gz/$_commit")
-sha256sums=('6a3bf53408fc0fa0d52fe8f2f55b9287e828764fd524c2fba16bef4104a8d07d')
+sha256sums=('2cb372c4abf03e155f47e279d5e1c4d660f5246067d7ceef570e6a8bf1c2bcaf')
 
 prepare() {
     cd "Remora-$_commit"
