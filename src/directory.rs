@@ -46,6 +46,7 @@ impl Id {
 pub struct Peer {
     pub address: Ipv4Addr,
     pub ticket: Invitation,
+    pub direct: Option<crate::direct::Destination>,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -55,6 +56,8 @@ pub enum Issue {
     Busy,
     #[cfg(not(feature = "smoke"))]
     Unreachable,
+    #[cfg(not(feature = "smoke"))]
+    UdpUnavailable,
     Consumed,
     BadReply,
 }
@@ -80,13 +83,13 @@ impl Issue {
                 "Too many requests. Try again in a minute.",
             ),
             #[cfg(not(feature = "smoke"))]
-            Self::Unreachable => (
-                "Для подключения по ID нужен доступный IPv4 и открытый TCP 48952.",
-                "ID connections need a reachable IPv4 address and TCP port 48952.",
+            Self::Unreachable | Self::UdpUnavailable => (
+                "Для ID нужен внешний IPv4. Попробуйте подключиться по IP или ссылке.",
+                "ID connections require a public IPv4. Try an IP address or link.",
             ),
             Self::Consumed => (
-                "ID использован. Нет прямого соединения. Проверьте доступность TCP 48952 и создайте новый ID.",
-                "ID used. No direct connection. Check TCP port 48952 and create a new ID.",
+                "ID использован. Нет прямой связи. Попробуйте новый ID или IP-адрес.",
+                "ID used. No direct connection. Try a new ID or an IP address.",
             ),
             Self::BadReply => (
                 "Сервер ID вернул неожиданный ответ.",

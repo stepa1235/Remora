@@ -1,8 +1,8 @@
 //! Single-session transport. Any I/O or protocol error terminates the session.
 //! Both users must compare the code out of band before allowing screen data.
+use crate::connection::Stream;
 use std::{
     io::{self, Read, Write},
-    net::TcpStream,
     sync::{Arc, Mutex},
 };
 
@@ -11,7 +11,7 @@ const CHUNK: usize = 60 * 1024;
 const TAG: usize = 16;
 
 pub struct Wire {
-    socket: TcpStream,
+    socket: Stream,
     transport: Arc<Mutex<snow::TransportState>>,
     scratch: Vec<u8>,
 }
@@ -21,11 +21,12 @@ fn invalid(error: snow::Error) -> io::Error {
 }
 
 pub fn handshake(
-    mut socket: TcpStream,
+    socket: impl Into<Stream>,
     host: bool,
     invitation: Option<&crate::invite::Invitation>,
 ) -> io::Result<(Wire, String)> {
-    socket.set_nodelay(true)?;
+    let mut socket = socket.into();
+    socket.low_latency()?;
     // Keep direct sessions compatible. Invitation sessions use the library's
     // standard XXpsk2 pattern, never a plaintext token or a fallback to XX.
     let suite = if invitation.is_some() {
@@ -85,7 +86,7 @@ pub fn handshake(
 }
 
 /// Directional wrappers have no Clone implementation. Each direction has
-/// exactly one TCP user, preserving the order of its Noise records.
+/// exactly one writer or reader, preserving the order of its Noise records.
 pub struct Writer(Wire);
 pub struct Reader(Wire);
 
@@ -180,7 +181,11 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{net::TcpListener, thread, time::Duration};
+    use std::{
+        net::{TcpListener, TcpStream},
+        thread,
+        time::Duration,
+    };
 
     fn session(stream: TcpStream, host: bool) -> (Wire, String) {
         let timeout = Some(Duration::from_secs(5));

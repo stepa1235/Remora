@@ -141,6 +141,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let invite = flag("--invite");
     let by_id = flag("--id");
     assert!(!(invite && by_id));
+    let quic = flag("--quic");
+    assert!(!quic || by_id, "--quic requires --id");
+    let blocked = flag("--udp-blocked");
+    assert!(!blocked || quic, "--udp-blocked requires --quic");
     let method = if by_id {
         ShareKind::Id
     } else if invite {
@@ -231,6 +235,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             use slint::Model;
                             assert_eq!(host.get_by_link(), invite);
                             assert_eq!(host.get_by_id(), by_id);
+                            assert_eq!(host.get_udp_available(), quic);
                             host.get_listen_targets()
                                 .row_data(0)
                                 .expect("missing invitation")
@@ -257,6 +262,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         assert_eq!(viewer.get_by_link(), invite);
                         assert_eq!(viewer.get_by_id(), by_id);
                         assert_eq!(host.get_code(), viewer.get_code());
+                        let expected = if quic && !blocked { "QUIC" } else { "TCP" };
+                        assert_eq!(host.get_protocol(), expected);
+                        assert_eq!(viewer.get_protocol(), expected);
+                        println!("PASS direct {expected}");
                         assert_eq!(viewer.get_code().len(), 14);
                         assert!(!host.get_grant() && !host.get_sound_grant());
                         host.set_grant(control);
@@ -368,6 +377,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (-2, (0, 0)) => {
                         assert_eq!(viewer.get_frame().size().width, 0);
                         assert!(!host.get_grant() && !host.get_sound_grant());
+                        for app in [&host, &viewer] {
+                            assert!(app.get_peer().is_empty() && app.get_code().is_empty());
+                            let message = app.get_message();
+                            assert!(
+                                message.is_empty()
+                                    || message.starts_with("Собеседник завершил")
+                                    || message.starts_with("The other device ended"),
+                                "unexpected session end: {message}"
+                            );
+                        }
                         if reject {
                             assert_eq!(count, 0);
                             assert!(RECEIVED.lock().unwrap().is_empty());

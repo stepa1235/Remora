@@ -1,9 +1,15 @@
 //! One service, two network paths. Both paths use the same fixed HTTPS
-//! origin and the same certificate checks. Only the health check is retried.
+//! origin and the same certificate checks. A lost claim is never retried.
+mod probe;
 use super::{Id, Invitation, Issue, Peer};
+use crate::{
+    direct::{Destination, Listener},
+    quic::Identity,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,7 +22,7 @@ use ureq::{
     config::Config,
     http::Uri,
     unversioned::{
-        resolver::{ResolvedSocketAddrs, Resolver},
+        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
         transport::{DefaultConnector, NextTimeout},
     },
 };
@@ -61,7 +67,8 @@ fn url(operation: &str) -> String {
     format!("https://{HOST}:{PORT}/v1/{operation}")
 }
 
-// The network service never supplies a LAN address, hostname or port.
+// The network service never supplies a LAN address or hostname. TCP uses a
+// fixed port, UDP only accepts a separately verified public endpoint.
 // Direct IP and link sessions remain available separately for local networks.
 fn public(address: Ipv4Addr) -> bool {
     let [a, b, c, _] = address.octets();
@@ -80,25 +87,43 @@ fn public(address: Ipv4Addr) -> bool {
             ))
 }
 
+// Record a single public address from the exact DNS resolution used by
+// the TLS check. A split or ambiguous answer leaves UDP disabled, while
+// ordinary HTTPS/TCP still works. Never perform a second UDP-only lookup.
 #[derive(Debug)]
-struct Alternate(Ipv4Addr);
+struct Origin {
+    fixed: Option<Ipv4Addr>,
+    selected: Arc<Mutex<Option<Ipv4Addr>>>,
+}
 
-impl Resolver for Alternate {
+impl Resolver for Origin {
     fn resolve(
         &self,
         uri: &Uri,
-        _: &Config,
-        _: NextTimeout,
+        config: &Config,
+        timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         if uri.scheme_str() != Some("https")
             || uri.host() != Some(HOST)
             || uri.port_u16() != Some(PORT)
-            || !public(self.0)
         {
             return Err(ureq::Error::ConnectionFailed);
         }
-        let mut addrs = self.empty();
-        addrs.push(SocketAddr::from((self.0, PORT)));
+        let addrs = if let Some(ip) = self.fixed {
+            if !public(ip) {
+                return Err(ureq::Error::ConnectionFailed);
+            }
+            let mut addrs = self.empty();
+            addrs.push(SocketAddr::from((ip, PORT)));
+            addrs
+        } else {
+            DefaultResolver::default().resolve(uri, config, timeout)?
+        };
+        let mut selected = self.selected.lock().unwrap();
+        *selected = match addrs.as_ref() {
+            [SocketAddr::V4(addr)] if public(*addr.ip()) => Some(*addr.ip()),
+            _ => None,
+        };
         Ok(addrs)
     }
 }
@@ -109,8 +134,11 @@ fn config() -> Config {
         .max_redirects(0)
         .proxy(None)
         .user_agent("Remora-Directory/1")
+        // The resolver can need a second DNS attempt. The handshake keeps
+        // its own short limit. The UI can cancel during either operation.
+        .timeout_resolve(Some(Duration::from_secs(7)))
         .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_global(Some(Duration::from_secs(4)))
+        .timeout_global(Some(Duration::from_secs(10)))
         .build()
 }
 
@@ -145,8 +173,18 @@ fn healthy(agent: &Agent) -> bool {
     )
 }
 
-fn alternate(ip: Ipv4Addr) -> Agent {
-    Agent::with_parts(config(), DefaultConnector::default(), Alternate(ip))
+fn route(fixed: Option<Ipv4Addr>) -> Option<(Agent, Option<Ipv4Addr>)> {
+    let selected = Arc::new(Mutex::new(None));
+    let resolver = Origin {
+        fixed,
+        selected: selected.clone(),
+    };
+    let agent = Agent::with_parts(config(), DefaultConnector::default(), resolver);
+    if !healthy(&agent) {
+        return None;
+    }
+    let ip = *selected.lock().unwrap();
+    Some((agent, ip))
 }
 
 fn check(stop: &AtomicBool) -> Result<(), Issue> {
@@ -157,70 +195,79 @@ fn check(stop: &AtomicBool) -> Result<(), Issue> {
     }
 }
 
-fn service(stop: &AtomicBool) -> Result<Agent, Issue> {
+fn service(stop: &AtomicBool) -> Result<(Agent, Option<Ipv4Addr>), Issue> {
     check(stop)?;
-    // Remember only the working server address, in memory. A new TLS
-    // connection and health check still precede every ID operation.
     let cached = *LAST_ALTERNATE.lock().unwrap();
     if let Some((at, ip)) = cached
         && at.elapsed() < ROUTE_TTL
     {
-        let agent = alternate(ip);
-        if healthy(&agent) {
-            return Ok(agent);
+        if let Some(service) = route(Some(ip)) {
+            return Ok(service);
         }
         *LAST_ALTERNATE.lock().unwrap() = None;
         check(stop)?;
     }
-    let agent = Agent::new_with_config(config());
-    if healthy(&agent) {
-        return Ok(agent);
+    if let Some(service) = route(None) {
+        return Ok(service);
     }
     check(stop)?;
     // The fallback file contains one public address only. It never receives
     // an ID, an invitation or a peer's address. TLS SNI remains unchanged.
-    let route: Route = get_json(&agent, ROUTE)?;
-    if !public(route.ipv4) {
+    let other: Route = get_json(&Agent::new_with_config(config()), ROUTE)?;
+    if !public(other.ipv4) {
         return Err(Issue::BadReply);
     }
     check(stop)?;
-    let other = alternate(route.ipv4);
-    if !healthy(&other) {
-        return Err(Issue::Offline);
-    }
-    *LAST_ALTERNATE.lock().unwrap() = Some((Instant::now(), route.ipv4));
-    Ok(other)
+    let connected = route(Some(other.ipv4)).ok_or(Issue::Offline)?;
+    *LAST_ALTERNATE.lock().unwrap() = Some((Instant::now(), other.ipv4));
+    Ok(connected)
 }
 
 fn post(agent: &Agent, operation: &str, body: &[u8]) -> Result<Zeroizing<Vec<u8>>, Issue> {
     let mut reply = agent
         .post(url(operation))
+        .config()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
         .content_type("application/json")
         .send(body)
         .map_err(|e| match e {
-            ureq::Error::StatusCode(404) if matches!(operation, "claim" | "check") => {
+            ureq::Error::StatusCode(404)
+                if matches!(operation, "claim" | "claim-direct" | "check" | "peer") =>
+            {
                 Issue::Expired
+            }
+            ureq::Error::StatusCode(409)
+                if matches!(operation, "claim-direct" | "create-direct") =>
+            {
+                Issue::UdpUnavailable
             }
             ureq::Error::StatusCode(429 | 503) => Issue::Busy,
             ureq::Error::StatusCode(403) => Issue::Unreachable,
             _ => Issue::Offline,
         })?;
-    if reply.status()
-        != (if matches!(operation, "revoke" | "check") {
-            204
-        } else {
-            200
-        })
-    {
+    if reply.status() == 204 && matches!(operation, "revoke" | "check" | "peer") {
+        return Ok(Zeroizing::default());
+    }
+    if reply.status() != 200 || matches!(operation, "revoke" | "check") {
         return Err(Issue::BadReply);
     }
-    reply
+    let limit = if operation == "claim-direct" {
+        1024
+    } else {
+        MAX_RESPONSE
+    };
+    let data = reply
         .body_mut()
         .with_config()
-        .limit(MAX_RESPONSE)
+        .limit(limit)
         .read_to_vec()
         .map(Zeroizing::new)
-        .map_err(|_| Issue::BadReply)
+        .map_err(|_| Issue::Offline)?;
+    if data.is_empty() {
+        return Err(Issue::BadReply);
+    }
+    Ok(data)
 }
 
 #[derive(Deserialize)]
@@ -235,6 +282,7 @@ struct Created<'a> {
 pub struct Registration {
     pub id: Id,
     pub ticket: Invitation,
+    pub direct: Option<Listener>,
     credentials: Arc<Zeroizing<String>>,
     agent: Agent,
     pending: Option<Pending>,
@@ -242,31 +290,74 @@ pub struct Registration {
     used: Arc<AtomicBool>,
 }
 
+struct Announce {
+    socket: UdpSocket,
+    service: SocketAddr,
+    send: crossbeam_channel::Sender<SocketAddr>,
+}
+
+fn peer_address(body: &[u8]) -> Result<SocketAddr, Issue> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Observed {
+        address: Ipv4Addr,
+        port: u16,
+    }
+    let peer: Observed = serde_json::from_slice(body).map_err(|_| Issue::BadReply)?;
+    if peer.port < 1024 || !public(peer.address) {
+        return Err(Issue::BadReply);
+    }
+    Ok(SocketAddr::from((peer.address, peer.port)))
+}
+
 impl Registration {
     pub fn used(&self) -> bool {
         self.used.load(Ordering::Acquire)
     }
 
-    fn watch(&self, stop: crossbeam_channel::Receiver<()>) -> Result<(), Issue> {
+    fn watch(
+        &self,
+        stop: crossbeam_channel::Receiver<()>,
+        announce: Option<Announce>,
+    ) -> Result<(), Issue> {
         let agent = self.agent.clone();
         let credentials = self.credentials.clone();
         let used = self.used.clone();
         thread::Builder::new()
             .name("remora-check-id".into())
             .spawn(move || {
-                // A guest may claim the ID but fail to reach the TCP listener.
-                // Do not block accept while checking, or turn a temporary
-                // directory outage into the loss of a direct connection.
+                let mut last_packet = Instant::now();
+                let (method, interval) = if announce.is_some() {
+                    ("peer", Duration::from_secs(2))
+                } else {
+                    ("check", Duration::from_secs(3))
+                };
+                // Only an authenticated notification can mark a room used.
+                // A failed poll never takes away the existing TCP listener.
                 while let Err(crossbeam_channel::RecvTimeoutError::Timeout) =
-                    stop.recv_timeout(Duration::from_secs(3))
+                    stop.recv_timeout(interval)
                 {
-                    if matches!(
-                        post(&agent, "check", credentials.as_bytes()),
-                        Err(Issue::Expired)
-                    ) {
-                        used.store(true, Ordering::Release);
-                        break;
+                    if let Some(a) = &announce
+                        && last_packet.elapsed() >= Duration::from_secs(10)
+                    {
+                        // A mapping can expire before an ID. The service
+                        // deliberately ignores these four-byte keepalives.
+                        let _ = a.socket.send_to(b"RMK1", a.service);
+                        last_packet = Instant::now();
                     }
+                    match post(&agent, method, credentials.as_bytes()) {
+                        Err(Issue::Expired) => {}
+                        Ok(data) if !data.is_empty() => {
+                            if let Some(a) = &announce
+                                && let Ok(peer) = peer_address(&data)
+                            {
+                                let _ = a.send.try_send(peer);
+                            }
+                        }
+                        _ => continue,
+                    }
+                    used.store(true, Ordering::Release);
+                    break;
                 }
             })
             .map_err(|_| Issue::Offline)?;
@@ -291,11 +382,63 @@ impl Drop for Registration {
     }
 }
 
+// A 409 means the UDP proof was refused *before* any ID operation. Only
+// this explicit response permits a second call using the TCP-only API.
+fn offer(agent: &Agent, ip: Option<Ipv4Addr>, stop: &AtomicBool) -> Result<Option<Offer>, Issue> {
+    let Some(probe) = probe::attempt(ip, stop) else {
+        return Ok(None);
+    };
+    let Ok(identity) = Identity::new() else {
+        return Ok(None);
+    };
+    let Ok(kept) = probe.socket.try_clone() else {
+        return Ok(None);
+    };
+    let certificate = URL_SAFE_NO_PAD.encode(identity.certificate());
+    let body = Zeroizing::new(format!(
+        r#"{{"proof":"{}","cert":"{}"}}"#,
+        probe.token.as_str(),
+        certificate
+    ));
+    check(stop)?;
+    let data = match post(agent, "create-direct", body.as_bytes()) {
+        Err(Issue::UdpUnavailable) => return Ok(None),
+        result => result?,
+    };
+    let (listener, send) = Listener::new(probe.socket, identity);
+    let announce = Announce {
+        socket: kept,
+        service: probe.service,
+        send,
+    };
+    Ok(Some(Offer {
+        data,
+        listener,
+        announce,
+    }))
+}
+
+struct Offer {
+    data: Zeroizing<Vec<u8>>,
+    listener: Listener,
+    announce: Announce,
+}
+
 pub fn create(stop: &AtomicBool) -> Result<Registration, Issue> {
-    let agent = service(stop)?;
+    let (agent, ip) = service(stop)?;
+    register(agent, ip, stop)
+}
+
+fn register(agent: Agent, ip: Option<Ipv4Addr>, stop: &AtomicBool) -> Result<Registration, Issue> {
     let pending = Pending::new();
     check(stop)?;
-    let data = post(&agent, "create", b"{}")?;
+    let (data, direct, announce) = match offer(&agent, ip, stop)? {
+        Some(offer) => (offer.data, Some(offer.listener), Some(offer.announce)),
+        None => {
+            check(stop)?;
+            (post(&agent, "create", b"{}")?, None, None)
+        }
+    };
     let reply: Created<'_> = serde_json::from_slice(&data).map_err(|_| Issue::BadReply)?;
     let id = Id::parse(reply.id).ok_or(Issue::BadReply)?;
     if reply.ttl != 120 || id.as_str() != reply.id || reply.ticket == reply.owner {
@@ -312,6 +455,7 @@ pub fn create(stop: &AtomicBool) -> Result<Registration, Issue> {
     let slot = Registration {
         id,
         ticket,
+        direct,
         credentials,
         agent,
         pending: Some(pending),
@@ -319,32 +463,84 @@ pub fn create(stop: &AtomicBool) -> Result<Registration, Issue> {
         used: Arc::new(AtomicBool::new(false)),
     };
     check(stop)?;
-    slot.watch(stop_rx)?;
+    slot.watch(stop_rx, announce)?;
     Ok(slot)
 }
 
-fn decode_peer(data: &[u8]) -> Result<Peer, Issue> {
+fn decode_peer(data: &[u8], socket: Option<UdpSocket>) -> Result<Peer, Issue> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Claimed<'a> {
         address: Ipv4Addr,
         ticket: &'a str,
     }
-    let reply: Claimed<'_> = serde_json::from_slice(data).map_err(|_| Issue::BadReply)?;
-    if !public(reply.address) {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Direct<'a> {
+        address: Ipv4Addr,
+        ticket: &'a str,
+        port: u16,
+        cert: &'a str,
+    }
+    // The old API never accepts a supplied port. The extended form is
+    // valid only for a locally initiated UDP probe and a complete response.
+    let (address, ticket, direct) = if let Ok(r) = serde_json::from_slice::<Claimed<'_>>(data) {
+        (r.address, r.ticket, None)
+    } else {
+        let socket = socket.ok_or(Issue::BadReply)?;
+        let r: Direct<'_> = serde_json::from_slice(data).map_err(|_| Issue::BadReply)?;
+        if r.port < 1024 || r.cert.len() > 683 {
+            return Err(Issue::BadReply);
+        }
+        let certificate = URL_SAFE_NO_PAD
+            .decode(r.cert)
+            .map_err(|_| Issue::BadReply)?;
+        if !(128..=512).contains(&certificate.len()) {
+            return Err(Issue::BadReply);
+        }
+        let peer = SocketAddr::from((r.address, r.port));
+        (
+            r.address,
+            r.ticket,
+            Some(Destination {
+                socket,
+                peer,
+                certificate,
+            }),
+        )
+    };
+    if !public(address) {
         return Err(Issue::BadReply);
     }
     Ok(Peer {
-        address: reply.address,
-        ticket: Invitation::from_encoded(reply.ticket).map_err(|_| Issue::BadReply)?,
+        address,
+        ticket: Invitation::from_encoded(ticket).map_err(|_| Issue::BadReply)?,
+        direct,
     })
 }
 
 pub fn claim(id: Id, stop: &AtomicBool) -> Result<Peer, Issue> {
-    let body = format!(r#"{{"id":"{}"}}"#, id.as_str());
-    let agent = service(stop)?;
+    let (agent, ip) = service(stop)?;
+    lookup(&agent, ip, id, stop)
+}
+
+fn lookup(agent: &Agent, ip: Option<Ipv4Addr>, id: Id, stop: &AtomicBool) -> Result<Peer, Issue> {
     check(stop)?;
-    decode_peer(&post(&agent, "claim", body.as_bytes())?)
+    if let Some(probe) = probe::attempt(ip, stop) {
+        let body = Zeroizing::new(format!(
+            r#"{{"id":"{}","proof":"{}"}}"#,
+            id.as_str(),
+            probe.token.as_str()
+        ));
+        check(stop)?;
+        match post(agent, "claim-direct", body.as_bytes()) {
+            Err(Issue::UdpUnavailable) => {}
+            result => return decode_peer(&result?, Some(probe.socket)),
+        }
+    }
+    let body = Zeroizing::new(format!(r#"{{"id":"{}"}}"#, id.as_str()));
+    check(stop)?;
+    decode_peer(&post(agent, "claim", body.as_bytes())?, None)
 }
 
 #[cfg(test)]
@@ -372,12 +568,114 @@ mod tests {
             "1.1.1.1:42",
         ] {
             let s = format!(r#"{{"address":"{bad}","ticket":"{ticket}"}}"#);
-            assert!(matches!(decode_peer(s.as_bytes()), Err(Issue::BadReply)));
+            assert!(matches!(
+                decode_peer(s.as_bytes(), None),
+                Err(Issue::BadReply)
+            ));
         }
         let sample = format!(r#"{{"address":"1.1.1.1","ticket":"{ticket}"}}"#);
-        assert!(decode_peer(sample.as_bytes()).is_ok());
-        assert!(decode_peer(sample.replace('}', r#","port":12}"#).as_bytes()).is_err());
+        assert!(decode_peer(sample.as_bytes(), None).is_ok());
+        assert!(decode_peer(sample.replace('}', r#","port":12}"#).as_bytes(), None).is_err());
     }
+    #[test]
+    fn only_a_probed_socket_can_use_a_complete_public_candidate() {
+        let cert = URL_SAFE_NO_PAD.encode(Identity::new().unwrap().certificate());
+        let ticket = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let good =
+            format!(r#"{{"address":"1.1.1.1","ticket":"{ticket}","port":42424,"cert":"{cert}"}}"#);
+        let socket = || Some(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+        let parsed = decode_peer(good.as_bytes(), socket()).unwrap();
+        let direct = parsed.direct.unwrap();
+        assert_eq!(direct.peer, "1.1.1.1:42424".parse::<SocketAddr>().unwrap());
+        assert_eq!(URL_SAFE_NO_PAD.encode(direct.certificate), cert);
+        assert!(decode_peer(good.as_bytes(), None).is_err());
+        for malformed in [
+            good.replace("42424", "0"),
+            good.replace("42424", "443"),
+            good.replace("42424", "65536"),
+            good.replace("1.1.1.1", "192.168.10.11"),
+            good.replace("1.1.1.1", "127.0.0.1"),
+            good.replace("1.1.1.1", "192.0.2.2"),
+            good.replace("1.1.1.1", "localhost"),
+            good.replace(&cert, "!"),
+            good.replace(&cert, ""),
+            good.replace(&cert, &URL_SAFE_NO_PAD.encode([0; 513])),
+            good.replace(r#""port":42424,"#, ""),
+            good.replace(&format!(r#","cert":"{cert}""#), ""),
+            good.replace('}', r#","other":null}"#),
+            good.replace('}', r#","port":42424}"#),
+        ] {
+            assert!(matches!(
+                decode_peer(malformed.as_bytes(), socket()),
+                Err(Issue::BadReply)
+            ));
+        }
+        let observed = r#"{"address":"1.1.1.1","port":42424}"#;
+        assert_eq!(peer_address(observed.as_bytes()).unwrap(), direct.peer);
+        for bad in [
+            observed.replace("42424", "22"),
+            observed.replace("1.1.1.1", "::1"),
+            observed.replace("1.1.1.1", "10.0.0.1"),
+            observed.replace('}', r#","port":42424}"#),
+            good,
+        ] {
+            assert!(matches!(peer_address(bad.as_bytes()), Err(Issue::BadReply)));
+        }
+    }
+
+    fn wait_for_claim(slot: &Registration) {
+        let start = Instant::now();
+        while !slot.used() {
+            assert!(start.elapsed() < Duration::from_secs(12));
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    #[ignore = "contacts the official service with two UDP sockets, no screen or input"]
+    fn official_udp_candidates() {
+        let stop = AtomicBool::new(false);
+        let slot = create(&stop).unwrap();
+        assert!(
+            slot.direct.is_some(),
+            "UDP service unreachable, TCP still available"
+        );
+        let guest = claim(slot.id.clone(), &stop).unwrap();
+        assert!(guest.ticket.key() == slot.ticket.key());
+        let destination = guest.direct.expect("both clients must verify UDP");
+        assert_eq!(destination.peer.ip(), guest.address);
+        wait_for_claim(&slot);
+        let observed = slot.direct.as_ref().unwrap().peer().unwrap();
+        assert!(observed.port() >= 1024);
+        assert_ne!(observed, destination.peer);
+        assert!(matches!(claim(slot.id.clone(), &stop), Err(Issue::Expired)));
+        drop(slot);
+        finish_revocations();
+    }
+
+    #[test]
+    #[ignore = "contacts the official directory to check both TCP-only combinations"]
+    fn official_legacy_compatibility() {
+        let stop = AtomicBool::new(false);
+        for old_host in [false, true] {
+            let (agent, ip) = service(&stop).unwrap();
+            let slot = register(agent.clone(), if old_host { None } else { ip }, &stop).unwrap();
+            assert_eq!(slot.direct.is_some(), !old_host);
+            let guest = lookup(
+                &agent,
+                if old_host { ip } else { None },
+                slot.id.clone(),
+                &stop,
+            )
+            .unwrap();
+            assert!(guest.direct.is_none());
+            assert!(guest.ticket.key() == slot.ticket.key());
+            wait_for_claim(&slot);
+            drop(slot);
+            finish_revocations();
+        }
+    }
+
     #[test]
     fn cancelled_directory_operations_do_not_resolve_any_address() {
         let stop = AtomicBool::new(true);
@@ -398,11 +696,7 @@ mod tests {
         assert!(slot.ticket.key() == peer.ticket.key());
         assert!(public(peer.address));
         assert!(matches!(claim(slot.id.clone(), &stop), Err(Issue::Expired)));
-        let start = Instant::now();
-        while !slot.used() {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            thread::sleep(Duration::from_millis(50));
-        }
+        wait_for_claim(&slot);
         drop(slot);
         let unused = create(&stop).unwrap();
         let id = unused.id.clone();

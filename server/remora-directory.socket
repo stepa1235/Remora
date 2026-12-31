@@ -1,0 +1,9 @@
+[Unit]
+Description=Remora direct path discovery
+
+[Socket]
+ListenDatagram=0.0.0.0:48954
+Service=remora-directory.service
+
+[Install]
+WantedBy=sockets.target

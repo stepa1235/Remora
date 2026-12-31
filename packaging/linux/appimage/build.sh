@@ -29,26 +29,46 @@ fi
 tmp=$(mktemp -d "$out/.remora-appimage.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
-# AppImage/type2-runtime fedfad51acc2860b2916a1eef32ba4a500ff31ef.
-# Pin both the official asset and its license. Never trust a rolling tag.
+# The public release URL avoids the API quota on shared CI runners. The
+# continuous tag can move, so check the bytes before accepting either URL.
+runtime_commit=fedfad51acc2860b2916a1eef32ba4a500ff31ef
+runtime_sha=617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
+license_sha=aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1
+
+verify_file() (
+    cd "$tmp" || exit 1
+    printf '%s  %s\n' "$2" "$1" | sha256sum --check
+)
+
+download_verified() {
+    local file=$1 digest=$2 media=$3 url
+    shift 3
+    for url; do
+        printf 'Downloading %s from %s\n' "$file" "$url" >&2
+        if curl -q --proto '=https' --proto-redir '=https' -fsSL \
+                --connect-timeout 8 --max-time 30 --retry 2 --retry-max-time 45 \
+                --max-redirs 5 --max-filesize 2097152 -H "Accept: $media" \
+                -o "$tmp/$file" "$url" && verify_file "$file" "$digest"; then
+            return 0
+        fi
+    done
+    echo "Could not download a verified $file. See APPIMAGE_RUNTIME in $here/README.md." >&2
+    return 1
+}
+
 if [[ -n ${APPIMAGE_RUNTIME:-} ]]; then
     install -m644 -- "$APPIMAGE_RUNTIME" "$tmp/runtime"
     install -m644 -- "${APPIMAGE_RUNTIME_LICENSE:-$(dirname -- "$APPIMAGE_RUNTIME")/runtime-LICENSE}" "$tmp/runtime-LICENSE"
+    verify_file runtime "$runtime_sha"
+    verify_file runtime-LICENSE "$license_sha"
 else
-    curl -q --proto '=https' -fsSL --retry 2 -H 'Accept: application/octet-stream' \
-        https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641 \
-        -o "$tmp/runtime"
-    curl -q --proto '=https' -fsSL --retry 2 \
-        https://raw.githubusercontent.com/AppImage/type2-runtime/fedfad51acc2860b2916a1eef32ba4a500ff31ef/LICENSE \
-        -o "$tmp/runtime-LICENSE"
+    download_verified runtime "$runtime_sha" application/octet-stream \
+        https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
+        https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641
+    download_verified runtime-LICENSE "$license_sha" application/vnd.github.raw+json \
+        "https://raw.githubusercontent.com/AppImage/type2-runtime/$runtime_commit/LICENSE" \
+        "https://api.github.com/repos/AppImage/type2-runtime/contents/LICENSE?ref=$runtime_commit"
 fi
-(
-    cd "$tmp"
-    sha256sum --check <<'HASHES'
-617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46  runtime
-aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1  runtime-LICENSE
-HASHES
-)
 
 app="$tmp/AppDir"
 icons=usr/share/icons/hicolor

@@ -1,6 +1,6 @@
 [package]
 name = "remora"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -26,6 +26,9 @@ webbrowser = "1"
 getrandom = "0.4"
 base64 = "0.23"
 zeroize = "1"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "zeroize"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31"

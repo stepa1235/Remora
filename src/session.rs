@@ -1,5 +1,7 @@
 use crate::{
-    App, ShareKind, directory,
+    App, ShareKind,
+    connection::Stream,
+    directory,
     events::{Event, Queue},
     invite::Invitation,
     media,
@@ -10,7 +12,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use slint::{ComponentHandle, Model, Weak};
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -40,7 +42,7 @@ pub struct Options {
 /// New object per session. A late task from the previous peer cannot
 /// consume this session's permissions, input queue, or socket.
 pub struct State {
-    socket: Mutex<Option<TcpStream>>,
+    socket: Mutex<Option<Stream>>,
     pub stop: AtomicBool,
     pub audio_stop: AtomicBool,
     pub control_stop: AtomicBool,
@@ -81,7 +83,7 @@ impl State {
         }
     }
 
-    pub fn attach(&self, s: &TcpStream) -> io::Result<()> {
+    pub fn attach(&self, s: &Stream) -> io::Result<()> {
         let mut slot = self.socket.lock().unwrap();
         self.check()?;
         *slot = Some(s.try_clone()?);
@@ -93,7 +95,7 @@ impl State {
         self.control_stop.store(true, Ordering::Release);
         self.audio_stop.store(true, Ordering::Release);
         if let Some(socket) = self.socket.lock().unwrap().take() {
-            let _ = socket.shutdown(Shutdown::Both);
+            socket.shutdown();
         }
         let _ = self.notify.try_send(());
     }
@@ -277,7 +279,7 @@ fn listen(
     ui: &Weak<App>,
     c: &Arc<State>,
     method: ShareKind,
-) -> io::Result<(TcpStream, Option<Invitation>)> {
+) -> io::Result<(Stream, Option<Invitation>)> {
     c.check()?;
     let v4 = if cfg!(feature = "smoke") {
         Ipv4Addr::LOCALHOST
@@ -306,11 +308,12 @@ fn listen(
     };
     // Publish only the address families for which bind actually succeeded.
     // All listed links belong to the same single pending connection.
-    let registration = if method == ShareKind::Id {
+    let mut registration = if method == ShareKind::Id {
         Some(directory_call(c, directory::create)?)
     } else {
         None
     };
+    let direct = registration.as_ref().is_some_and(|r| r.direct.is_some());
     let invitation = match &registration {
         Some(slot) => Some(slot.ticket.clone()),
         None if method == ShareKind::Link => Some(Invitation::new()?),
@@ -327,6 +330,7 @@ fn listen(
     c.check()?;
     ui.upgrade_in_event_loop(move |app| {
         app.set_families(families.into());
+        app.set_udp_available(direct);
         if let Some(id) = display_id {
             app.set_listen_targets(std::rc::Rc::new(slint::VecModel::from(vec![id.into()])).into());
             return;
@@ -350,20 +354,30 @@ fn listen(
         c.check()?;
         if !used && registration.as_ref().is_some_and(|slot| slot.used()) {
             used = true;
-            // Claim precedes connect. The guest still needs its full TCP
-            // timeout, but the ID is no longer valid for another request.
-            deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(6));
+            // The ID has already been consumed. Allow one UDP rendezvous
+            // and the direct TCP fallback, even near the end of the ID TTL.
+            deadline =
+                Instant::now() + CONNECT_TIMEOUT + Duration::from_secs(if direct { 12 } else { 6 });
             ui.upgrade_in_event_loop(|app| {
                 app.set_request_arrived(true);
                 app.set_listen_targets(Default::default());
             })
             .map_err(io::Error::other)?;
         }
+        if let Some(slot) = registration.as_mut()
+            && let Some(peer) = slot.direct.as_ref().and_then(|d| d.peer())
+            && let Some(listener) = slot.direct.take()
+        {
+            if let Ok(channel) = listener.accept(peer, &c.stop) {
+                return Ok((Stream::Quic(channel), invitation));
+            }
+            c.check()?;
+        }
         for listener in std::iter::once(&primary).chain(secondary.as_ref()) {
             match listener.accept() {
                 Ok((s, _)) => {
                     s.set_nonblocking(false)?;
-                    return Ok((s, invitation));
+                    return Ok((s.into(), invitation));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e),
@@ -378,22 +392,45 @@ fn listen(
     }
 }
 
+// A failed UDP path may fall back to the same host's fixed TCP port.
+// A new ticket is never requested. All transport attempts precede Noise,
+// so a failed code check or declined session cannot trigger a second try.
+fn connect_id(
+    c: &State,
+    endpoint: SocketAddr,
+    direct: Option<crate::direct::Destination>,
+) -> io::Result<Stream> {
+    c.check()?;
+    if let Some(route) = direct {
+        if route.peer.ip() != endpoint.ip()
+            || (cfg!(feature = "smoke") && !route.peer.ip().is_loopback())
+        {
+            return Err(io::Error::other(directory::Issue::BadReply));
+        }
+        if let Ok(channel) = route.connect(&c.stop) {
+            return Ok(Stream::Quic(channel));
+        }
+        c.check()?;
+    }
+    connect_ip(c, endpoint)
+        .map(Stream::from)
+        .map_err(|_| io::Error::other(directory::Issue::Consumed))
+}
+
 fn run(ui: &Weak<App>, c: &Arc<State>, request: Request) -> io::Result<()> {
     let host = matches!(request, Request::Listen(_));
     let (socket, invitation) = match request {
         Request::Listen(method) => listen(ui, c, method)?,
-        Request::Connect(peer, invitation) => (connect_ip(c, peer)?, invitation),
+        Request::Connect(peer, invitation) => (connect_ip(c, peer)?.into(), invitation),
         Request::Lookup(id) => {
             let found = directory_call(c, move |stop| directory::claim(id, stop))?;
             let endpoint = SocketAddr::from((found.address, PORT));
-            (
-                connect_ip(c, endpoint)
-                    .map_err(|_| io::Error::other(directory::Issue::Consumed))?,
-                Some(found.ticket),
-            )
+            let stream = connect_id(c, endpoint, found.direct)?;
+            (stream, Some(found.ticket))
         }
     };
     let peer = socket.peer_addr()?.ip();
+    let protocol = socket.protocol();
     c.attach(&socket)?;
     if host {
         ui.upgrade_in_event_loop(|app| {
@@ -409,6 +446,7 @@ fn run(ui: &Weak<App>, c: &Arc<State>, request: Request) -> io::Result<()> {
     c.check()?;
     ui.upgrade_in_event_loop(move |app| {
         app.set_peer(peer.to_string().into());
+        app.set_protocol(protocol.into());
         app.set_code(code.into());
         app.set_stage(2);
     })
@@ -421,7 +459,7 @@ fn run(ui: &Weak<App>, c: &Arc<State>, request: Request) -> io::Result<()> {
 // viewer has already confirmed but the owner has not. No capture, input
 // device or audio device is opened until both confirmations are present.
 fn wait_for_approval(
-    socket: &TcpStream,
+    socket: &Stream,
     wire: &mut wire::Wire,
     c: &State,
     host: bool,
@@ -546,6 +584,8 @@ pub fn install(ui: &App) {
         app.set_request_arrived(false);
         app.set_listen_targets(Default::default());
         app.set_families("".into());
+        app.set_udp_available(false);
+        app.set_protocol("".into());
         app.set_grant(false);
         app.set_sound_grant(false);
         app.set_interactive(false);
@@ -826,7 +866,7 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        c.attach(&peer).unwrap();
+        c.attach(&peer.into()).unwrap();
         c.cancel();
         assert_eq!(stream.peek(&mut [0]).unwrap(), 0);
         assert_eq!(
@@ -870,7 +910,7 @@ mod tests {
         c.cancel();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        assert!(c.attach(&stream).is_err());
+        assert!(c.attach(&stream.into()).is_err());
         c.push(Event::Button(1, true));
         assert_eq!(c.events.lock().unwrap().take(), b"[]");
     }

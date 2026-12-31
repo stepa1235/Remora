@@ -2,7 +2,9 @@
 //! parties have approved. Media and input have independent producers; the
 //! network writer is the sole owner of its direction's ordered Noise stream.
 use crate::{
-    App, audio, events,
+    App, audio,
+    connection::Stream,
+    events,
     input::Controller,
     picture::{Prepared, Source},
     session::{Grants, State},
@@ -13,7 +15,6 @@ use crossbeam_channel::{Receiver, SendTimeoutError, Sender, TrySendError, bounde
 use slint::Weak;
 use std::{
     io,
-    net::TcpStream,
     sync::{
         Condvar, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -62,7 +63,7 @@ fn choosing_screen(ui: &Weak<App>) -> io::Result<()> {
 
 // Neither peer may send media, input or further grants while the owner is
 // choosing a display. A disconnect should close the local dialog promptly.
-fn picker_check(socket: &TcpStream, c: &State) -> io::Result<()> {
+fn picker_check(socket: &Stream, c: &State) -> io::Result<()> {
     c.check()?;
     match socket.peek(&mut [0u8; 1]) {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
@@ -75,7 +76,7 @@ fn picker_check(socket: &TcpStream, c: &State) -> io::Result<()> {
 pub fn run(
     ui: &Weak<App>,
     c: &State,
-    socket: TcpStream,
+    socket: Stream,
     mut wire: Wire,
     host: bool,
     mut grant: Grants,
@@ -605,11 +606,14 @@ mod tests {
     use super::*;
     #[test]
     fn picker_is_cancelled_on_stop_disconnect_or_unexpected_input() {
-        use std::{io::Write, net::TcpListener};
+        use std::{
+            io::Write,
+            net::{TcpListener, TcpStream},
+        };
         for step in 0..3 {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let host = listener.accept().unwrap().0;
+            let host = Stream::from(listener.accept().unwrap().0);
             host.set_nonblocking(true).unwrap();
             let state = State::new(Default::default());
             picker_check(&host, &state).unwrap();

@@ -107,6 +107,8 @@ export component App inherits Window {
     in property <bool> host;
     in property <string> message;
     in property <string> peer;
+    in property <string> protocol;
+    in property <bool> udp-available;
     in property <image> frame;
     callback start(bool,string,ShareKind);
     callback stop();
@@ -189,10 +191,10 @@ export component App inherits Window {
                 }
                 Body {
                     font-size: 13px;
-                    text: ru ? "Сервер передаст ваш внешний IPv4 первому, кто введёт ваш ID." : "The server shares your public IPv4 with the first person to enter your ID.";
+                    text: ru ? "При подключении по ID устройства узнают внешние адреса друг друга." : "The ID service shares network addresses between the two devices.";
                 }
                 Rectangle { vertical-stretch: 1; }
-                Body { text: "P2P   ·   TCP 48952   ·   " + root.profile-text; color: #908b9f; font-size: 13px; }
+                Body { text: "P2P   ·   QUIC / TCP   ·   " + root.profile-text; color: #908b9f; font-size: 13px; }
             }
             if page == 1 : VerticalLayout {
                 padding: 34px;
@@ -307,7 +309,7 @@ export component App inherits Window {
     if stage == 4 && !host : Viewer {
         ru: root.ru;
         frame: root.frame;
-        stats: root.stats;
+        stats: root.stats == "" ? "" : root.protocol + "  ·  " + root.stats;
         panel: root.panel;
         tools-open <=> root.tools-open;
         expanded: root.expanded;
@@ -341,7 +343,7 @@ export component App inherits Window {
         if stage == 1 && host && !root.request-arrived : Body {
             text: root.families == "" ?
                 (root.by-id ? (ru ? "Получаем ID…" : "Requesting an ID…") : (ru ? "Открываем порт…" : "Opening port…")) :
-                root.families + "  ·  TCP 48952   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining");
+                root.families + (root.udp-available ? "  ·  QUIC / TCP   ·   " : "  ·  TCP 48952   ·   ") + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining");
             color: #c5b6eb;
         }
         if stage == 1 && host && !root.request-arrived : Body {
@@ -369,7 +371,7 @@ export component App inherits Window {
             }
         }
         if stage > 1 : Body {
-            text: root.peer + (stage == 2 || stage == 3 || stage == 5 ? "   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining") : "");
+            text: root.peer + "   ·   " + root.protocol + (stage == 2 || stage == 3 || stage == 5 ? "   ·   " + (ru ? "Осталось " + root.remaining + " с" : root.remaining + " s remaining") : "");
         }
         if stage == 2 || stage == 3 : Heading { text: root.code; color: #be9bff; font-size: 34px; letter-spacing: 3px; }
         if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит экран и курсор. Отклоните запрос, если код отличается или вы не знаете собеседника." : "Your peer will see your screen and cursor. Reject unfamiliar peers and mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }

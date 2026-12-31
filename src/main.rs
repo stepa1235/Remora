@@ -4,6 +4,8 @@
 )]
 mod audio;
 mod capture;
+mod connection;
+mod direct;
 mod directory;
 mod events;
 #[cfg(any(test, feature = "smoke"))]
@@ -15,6 +17,7 @@ mod linux_capture;
 mod media;
 mod nvenc;
 mod picture;
+mod quic;
 mod session;
 mod settings;
 #[cfg(not(feature = "smoke"))]

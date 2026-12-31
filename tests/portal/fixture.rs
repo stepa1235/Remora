@@ -309,7 +309,7 @@ fn revocation_stops_audio_and_socket_without_requesting_another_frame() {
     let (host, _) = listener.accept().unwrap();
     peer.set_read_timeout(Some(TIMEOUT)).unwrap();
     let state = crate::session::State::new(Default::default());
-    state.attach(&host).unwrap();
+    state.attach(&host.into()).unwrap();
     thread::scope(|s| {
         let check = session.monitor();
         let guard = s.spawn(|| crate::media::monitor_permission(&state, check));
