@@ -164,6 +164,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         0
     };
     let nvenc = flag("--nvenc");
+    let extended = flag("--extended");
+    let limit = if extended { 300 } else { 200 };
     let (profile, width) = if flag("--game") {
         (1, 1920)
     } else if flag("--detail") {
@@ -194,7 +196,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let v = viewer.as_weak();
     let state = Arc::new(AtomicI32::new(0));
     std::thread::spawn(move || {
-        for tick in 1..=200 {
+        for tick in 1..=limit {
             std::thread::sleep(Duration::from_millis(100));
             let (h, v, step) = (h.clone(), v.clone(), state.clone());
             if slint::invoke_from_event_loop(move || {
@@ -248,7 +250,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let stages = (host.get_stage(), viewer.get_stage());
                 assert!(
-                    tick < 200,
+                    tick < limit,
                     "timeout {stages:?} {} {}",
                     host.get_message(),
                     viewer.get_message()
@@ -313,7 +315,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         viewer.invoke_keyboard("a".into(), true);
                         viewer.invoke_wheel(-1);
                         viewer.invoke_release_input();
-                        set(if profile == 0 { -3 } else { -tick - 60 });
+                        set(if extended {
+                            -tick - 170
+                        } else if profile == 0 {
+                            -3
+                        } else {
+                            -tick - 60
+                        });
                     }
                     (deadline, (4, 4)) if deadline < -60 => {
                         if tick % 10 == 0 {
@@ -322,6 +330,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 host.get_stats(),
                                 viewer.get_stats()
                             );
+                            println!(
+                                "LINK response_ms={} target_kbps={} frames={} adapted={}",
+                                host.get_response_ms(),
+                                host.get_target_kbps(),
+                                host.get_window_frames(),
+                                host.get_adapted()
+                            );
                         }
                         if tick >= -deadline {
                             set(-3);
@@ -329,6 +344,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (-3, (4, 4))
                         if viewer.get_stats().contains("FPS")
+                            && host.get_response_ms() > 0
                             && (!audio || count >= 3)
                             && (!control
                                 || RECEIVED
@@ -338,6 +354,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let received = RECEIVED.lock().unwrap();
                         check_input(&received, control);
+                        assert!((2..=12).contains(&host.get_window_frames()));
+                        assert!(host.get_target_kbps() > 0);
                         println!(
                             "PASS {ip}, events={}, opus={count}, {}",
                             received.len(),
@@ -369,7 +387,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (-5, (4, 4)) => {
                         check_input(&RECEIVED.lock().unwrap(), control);
-                        assert_eq!(viewer.get_frame().size().width, width);
+                        let size = viewer.get_frame().size();
+                        assert!(
+                            size.width == width
+                                || (profile != 0 && matches!(size.width, 1280 | 640))
+                        );
+                        assert_eq!(size.width * 9, size.height * 16);
                         snapshot(&viewer, "revoked");
                         host.invoke_stop();
                         set(-2);

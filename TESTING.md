@@ -1,5 +1,7 @@
 # Проверка Remora
 
+[English](TESTING.en.md) · [Руководство](README.md)
+
 Сборка с `--features smoke` заменяет экран и звук синтетическими данными, а команды ввода записывает в память. Её сетевые адреса ограничены loopback. Она не предназначена для обычных сеансов. После теста соберите клиент без флага smoke.
 
 ## Базовые проверки
@@ -78,6 +80,22 @@ python3 tests/interop.py --host target/release/remora --viewer target/release/re
 
 Аргументы указывают пути к двум тестовым сборкам. Можно передать разные исполняемые файлы. Сценарий запускает их на одном компьютере, сверяет коды через стандартные потоки и подтверждает тестовый сеанс только при совпадении. Затем проверяет видео, звук, синтетический ввод, отзыв разрешений и завершение на обеих сторонах. Вызов с `--nvenc` дополнительно требует аппаратного кодирования.
 
+## Адаптация видео к каналу
+
+[Стенд Linux](tests/link-lab/README.md) запускает два синтетических клиента в Xvfb в изолированной сети TCP. Нужны Bubblewrap, iproute2, Bash, GNU coreutils, Xvfb, Python 3.11 или новее и локальный IPv6. Запускайте от обычного пользователя. Первая команда проверяет программный кодировщик. Дополнительная проверка NVIDIA требует совместимой видеокарты и драйвера.
+
+```sh
+cargo test --release --locked video::tests::software_lowers_and_restores_rate_in_one_gop -- --exact --nocapture
+cargo test --release --locked video::tests::nvenc_lowers_and_restores_rate_in_one_gop -- --ignored --exact --nocapture
+cargo build --release --locked --features smoke
+binary=$(realpath -e "${CARGO_TARGET_DIR:-target}/release/remora")
+tests/link-lab/run.sh "$binary" --small --rtt-ms 130
+tests/link-lab/run.sh "$binary" --game --rtt-ms 50 --mbps 4
+tests/link-lab/run.sh "$binary" --game --rtt-ms 50 --mbps 2 --recover
+```
+
+Сравнивайте FPS зрителя при одинаковом разрешении в нескольких запусках. Строки `STATS` показывают фактические разрешение и битрейт. В `LINK` указаны отклик в миллисекундах, целевой битрейт в кбит/с и ограничение кадров в пути. В режиме `--recover` через четыре секунды после начала видео снимается ограничение скорости с сохранением задержки. Проверьте восстановление битрейта и размера изображения, возможность завершить сеанс на каждой стороне и очистку кадра. Стенд моделирует TCP на одном компьютере. QUIC, задержку монитора и поведение домашних сетей проверяйте отдельно.
+
 ## NVIDIA и измерение производительности
 
 ```sh
@@ -122,7 +140,7 @@ done
 
 ```sh
 cargo build --release --locked
-tests/x11-session/run.sh "${CARGO_TARGET_DIR:-target}/release/remora"
+tests/x11-session/run.sh "$(realpath -e "${CARGO_TARGET_DIR:-target}/release/remora")"
 ```
 
 Для звука нужны Python 3, Rust, PipeWire с модулем Pulse, WirePlumber и утилиты pactl, pacat и parec. Тест использует отдельный сервер с единственным виртуальным стереовыходом и его монитором.

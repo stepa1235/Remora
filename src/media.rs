@@ -1,24 +1,23 @@
 //! One authenticated, full-duplex session. No device is opened until both
 //! parties have approved. Media and input have independent producers; the
 //! network writer is the sole owner of its direction's ordered Noise stream.
+mod flow;
 use crate::{
     App, audio,
     connection::Stream,
     events,
     input::Controller,
-    picture::{Prepared, Source},
+    picture::{Prepared, Quality, Resolution, Source},
     session::{Grants, State},
     video::{Codec, Decoder, Encoder},
     wire::{Reader, Wire, Writer},
 };
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, TrySendError, bounded, select_biased};
+use flow::{Flight, Report};
 use slint::Weak;
 use std::{
     io,
-    sync::{
-        Condvar, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
@@ -31,7 +30,7 @@ const AUDIO_OFF: u8 = 5;
 const ACK: u8 = 6;
 const INPUT: u8 = 7;
 const CONTROL_OFF: u8 = 8;
-const MAX_IN_FLIGHT: u32 = 4;
+const DECODE_QUEUE: usize = 4;
 const SHORT: Duration = Duration::from_millis(20);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PICKER_TIMEOUT: Duration = Duration::from_secs(75);
@@ -184,39 +183,6 @@ fn audio_capture(ui: &Weak<App>, c: &State, tx: Sender<Vec<u8>>) {
     }
 }
 
-#[derive(Default)]
-struct Flight {
-    sent: AtomicU32,
-    acked: Mutex<u32>,
-    available: Condvar,
-}
-impl Flight {
-    fn ack(&self, id: u32) -> io::Result<()> {
-        let mut acked = self.acked.lock().unwrap();
-        if acked.checked_add(1) != Some(id) || id > self.sent.load(Ordering::Acquire) {
-            return Err(invalid());
-        }
-        *acked = id;
-        self.available.notify_one();
-        Ok(())
-    }
-
-    fn wait(&self, c: &State, id: u32) -> io::Result<()> {
-        let start = Instant::now();
-        let mut acked = self.acked.lock().unwrap();
-        while id.saturating_sub(*acked) > MAX_IN_FLIGHT {
-            c.check()?;
-            if start.elapsed() > TIMEOUT {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            // Resume on the actual acknowledgement. The timeout only serves
-            // to notice cancellation if the viewer stops responding.
-            (acked, _) = self.available.wait_timeout(acked, SHORT).unwrap();
-        }
-        c.check()
-    }
-}
-
 #[cfg(all(target_os = "linux", not(feature = "smoke")))]
 pub(crate) fn monitor_permission(c: &State, check: impl Fn() -> io::Result<()>) {
     worker(c, || {
@@ -237,8 +203,9 @@ fn share(
     mut device: Option<Controller>,
     prepared: Prepared,
 ) -> io::Result<()> {
-    let flight = Flight::default();
-    let (tx, rx) = bounded::<Vec<u8>>(5);
+    let (_, _, fps, bitrate) = c.options.profile.target();
+    let flight = Flight::new(writer.setup_round_trip(), fps, bitrate);
+    let (tx, rx) = bounded::<Vec<u8>>(2);
     let (keys, batches) = bounded(8);
     #[cfg(all(target_os = "linux", not(feature = "smoke")))]
     let monitor = match &prepared {
@@ -261,7 +228,7 @@ fn share(
                         continue;
                     }
                     if matches!(data[0], VIDEO_NV | VIDEO_CPU | VIDEO_JPEG) {
-                        flight.sent.store(number(&data[1..5])?, Ordering::Release);
+                        flight.sent(number(&data[1..5])?, data.len() - 5)?;
                     }
                     writer.send(&data)?;
                 }
@@ -339,7 +306,7 @@ struct Stats {
     since: Instant,
     frames: u32,
     bytes: usize,
-    first: bool,
+    format: Option<((u32, u32), &'static str)>,
 }
 impl Stats {
     fn new() -> Self {
@@ -347,18 +314,27 @@ impl Stats {
             since: Instant::now(),
             frames: 0,
             bytes: 0,
-            first: true,
+            format: None,
         }
     }
-    fn update(&mut self, ui: &Weak<App>, size: (u32, u32), codec: &str, bytes: usize) {
+    // Drop a partial interval on a format change. Mixing frames from two
+    // resolutions would attribute their combined FPS to only the newer one.
+    fn record(
+        &mut self,
+        now: Instant,
+        size: (u32, u32),
+        codec: &'static str,
+        bytes: usize,
+    ) -> Option<String> {
+        let changed = self.format != Some((size, codec));
         self.frames += 1;
         self.bytes += bytes;
-        let time = self.since.elapsed().as_secs_f32();
-        if !self.first && time < 1.0 {
-            return;
+        let time = now.duration_since(self.since).as_secs_f32();
+        if !changed && time < 1.0 {
+            return None;
         }
         let mut line = format!("{codec}  ·  {}×{}", size.0, size.1);
-        if !self.first {
+        if !changed {
             let fps = self.frames as f32 / time;
             let rate = self.bytes as f32 * 8.0 / time / 1e6;
             let speed = if rate < 1.0 {
@@ -368,12 +344,45 @@ impl Stats {
             };
             line.push_str(&format!("  ·  {fps:.0} FPS  ·  {speed}"));
         }
-        // Start measuring at the first frame, excluding device startup.
-        self.since = Instant::now();
+        self.since = now;
         self.frames = 0;
         self.bytes = 0;
-        self.first = false;
-        let _ = ui.upgrade_in_event_loop(move |app| app.set_stats(line.into()));
+        self.format = Some((size, codec));
+        Some(line)
+    }
+
+    fn update(
+        &mut self,
+        ui: &Weak<App>,
+        size: (u32, u32),
+        codec: &'static str,
+        bytes: usize,
+        sender: Option<(&str, Report, u32, bool)>,
+    ) {
+        let Some(mut line) = self.record(Instant::now(), size, codec, bytes) else {
+            return;
+        };
+        if let Some((source, ..)) = sender {
+            line = format!("{source} · {line}");
+        }
+        let link = sender.map(|(_, report, applied, limited)| {
+            let response = (report.response.as_secs_f64() * 1000.0).round() as i32;
+            (
+                response.max(1),
+                report.window as i32,
+                (applied / 1000) as i32,
+                limited,
+            )
+        });
+        let _ = ui.upgrade_in_event_loop(move |app| {
+            app.set_stats(line.into());
+            if let Some((response, window, kbps, limited)) = link {
+                app.set_response_ms(response);
+                app.set_window_frames(window);
+                app.set_target_kbps(kbps);
+                app.set_adapted(limited);
+            }
+        });
     }
 }
 
@@ -399,10 +408,14 @@ fn capture(
     let mut stats = Stats::new();
     let mut id = 1u32;
     let mut due = Instant::now();
+    let mut cadence = fps;
+    let mut applied = bitrate;
+    let mut unsupported = None;
+    let mut resolution = Resolution::default();
     #[cfg(all(target_os = "windows", not(feature = "smoke")))]
     let first_frame = due + Duration::from_secs(3);
     loop {
-        flight.wait(c, id)?;
+        let feedback = flight.wait(c, id, cadence)?;
         let frame = match source.next(|| c.check()) {
             // DXGI can be slow to produce the initial frame. Each short
             // wait returns here so that Stop still cancels promptly.
@@ -416,19 +429,41 @@ fn capture(
             }
             other => other?,
         };
-        let image = profile.adjust(frame)?;
+        let quality = resolution.update(
+            Instant::now(),
+            feedback.target,
+            profile,
+            feedback.response >= Duration::from_millis(650),
+        );
+        let image = profile.adjust(frame, quality)?;
         c.check()?;
         if size != image.dimensions() {
             size = image.dimensions();
-            encoder = Some(Encoder::new(
+            applied = feedback.target;
+            unsupported = None;
+            // Release the previous hardware session before reserving another.
+            drop(encoder.take());
+            encoder = Some(Encoder::with_rate(
                 size.0,
                 size.1,
                 fps,
+                applied,
                 bitrate,
                 c.options.prefer_nvenc,
             )?);
         }
         let active = encoder.as_mut().ok_or_else(invalid)?;
+        if applied != feedback.target && unsupported != Some(active.name()) {
+            match active.set_bitrate(feedback.target) {
+                Ok(()) => applied = feedback.target,
+                Err(error) => {
+                    // A driver may encode fine but lack dynamic rate support.
+                    // Keep the live stream, and try again only on another backend.
+                    eprintln!("{} bitrate adjustment unavailable: {error}", active.name());
+                    unsupported = Some(active.name());
+                }
+            }
+        }
         if let Some(bytes) = active.encode(&image)? {
             let kind = match active.codec() {
                 Codec::H264 if active.name() == "NVENC" => VIDEO_NV,
@@ -443,8 +478,14 @@ fn capture(
             stats.update(
                 ui,
                 size,
-                &format!("{} · {}", source.name(), active.name()),
+                active.name(),
                 bytes.len(),
+                (!feedback.response.is_zero()).then_some((
+                    source.name(),
+                    feedback,
+                    if kind == VIDEO_JPEG { 0 } else { applied },
+                    applied < bitrate || quality != Quality::Full,
+                )),
             );
             id = id.checked_add(1).ok_or_else(invalid)?;
         }
@@ -453,7 +494,8 @@ fn capture(
             "OpenH264" => 60,
             _ => fps,
         };
-        let interval = Duration::from_secs_f64(1.0 / f64::from(fps.min(cap)));
+        cadence = fps.min(cap);
+        let interval = Duration::from_secs_f64(1.0 / f64::from(cadence));
         due = next_capture(due, interval, Instant::now());
         thread::sleep(due.saturating_duration_since(Instant::now()));
     }
@@ -466,7 +508,7 @@ fn watch(
     mut reader: Reader,
     grant: Grants,
 ) -> io::Result<()> {
-    let (tx, video) = bounded::<Vec<u8>>(MAX_IN_FLIGHT as usize);
+    let (tx, video) = bounded::<Vec<u8>>(DECODE_QUEUE);
     let (sounds, audio_rx) = bounded::<Vec<u8>>(5);
     let (responses, ack) = bounded::<Vec<u8>>(8);
     thread::scope(|s| {
@@ -563,7 +605,7 @@ fn display(
             _ => return Err(invalid()),
         };
         if let Some(rgb) = decoder.decode(codec, &bytes[5..])? {
-            stats.update(ui, (rgb.width(), rgb.height()), name, bytes.len());
+            stats.update(ui, (rgb.width(), rgb.height()), name, bytes.len() - 5, None);
             let (done, painted) = bounded(1);
             ui.upgrade_in_event_loop(move |app| {
                 let previous = if app.get_stage() == 4 {
@@ -604,6 +646,24 @@ fn display(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn statistics_only_count_frames_of_the_current_format() {
+        let mut s = Stats::new();
+        let start = s.since;
+        let mut frame = |ms, w, codec, n| {
+            s.record(start + Duration::from_millis(ms), (w, w * 9 / 16), codec, n)
+        };
+        assert!(!frame(0, 1920, "NVENC", 90000).unwrap().contains("FPS"));
+        assert!(frame(500, 1920, "NVENC", 50000).is_none());
+        assert_eq!(
+            frame(1100, 640, "NVENC", 90000).unwrap(),
+            "NVENC  ·  640×360"
+        );
+        assert!(frame(1500, 640, "NVENC", 1000).is_none());
+        let low = frame(2100, 640, "NVENC", 1000).unwrap();
+        assert!(low.contains("2 FPS") && low.contains("16 kb/s"));
+        assert!(!frame(3200, 640, "OpenH264", 1000).unwrap().contains("FPS"));
+    }
     #[test]
     fn picker_is_cancelled_on_stop_disconnect_or_unexpected_input() {
         use std::{
@@ -663,9 +723,12 @@ mod tests {
     }
     #[test]
     fn reject_stale_and_future_acknowledgements() {
-        let f = Flight::default();
+        let f = Flight::new(Duration::from_millis(12), 60, 10_000_000);
         assert!(f.ack(1).is_err());
-        f.sent.store(3, Ordering::Release);
+        assert!(f.sent(2, 1).is_err());
+        for id in 1..=3 {
+            f.sent(id, 1).unwrap();
+        }
         f.ack(1).unwrap();
         assert!(f.ack(1).is_err());
         assert!(f.ack(3).is_err());
@@ -674,17 +737,20 @@ mod tests {
 
     #[test]
     fn a_full_frame_window_resumes_on_ack_and_honors_stop() {
-        let flight = Flight::default();
+        let flight = Flight::new(Duration::ZERO, 60, 10_000_000);
         let state = State::new(Default::default());
-        flight.sent.store(MAX_IN_FLIGHT, Ordering::Release);
-        flight.wait(&state, MAX_IN_FLIGHT).unwrap();
+        let limit = flight.wait(&state, 1, 60).unwrap().window;
+        for id in 1..=limit {
+            flight.wait(&state, id, 60).unwrap();
+            flight.sent(id, 10).unwrap();
+        }
         thread::scope(|s| {
-            let waiter = s.spawn(|| flight.wait(&state, MAX_IN_FLIGHT + 1));
+            let waiter = s.spawn(|| flight.wait(&state, limit + 1, 60));
             flight.ack(1).unwrap();
             waiter.join().unwrap().unwrap();
         });
         state.shutdown();
-        let error = flight.wait(&state, MAX_IN_FLIGHT + 2).unwrap_err();
+        let error = flight.wait(&state, limit + 2, 60).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 }

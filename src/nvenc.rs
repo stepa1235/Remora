@@ -98,8 +98,12 @@ impl Drop for Context {
 pub struct NvEncoder {
     width: u32,
     height: u32,
+    fps: u32,
     frame: u32,
     api: NV_ENCODE_API_FUNCTION_LIST,
+    // Keep an opaque copy of the exact preset, without retaining pointers
+    // into the startup stack or assuming every SDK enum was initialized.
+    preset: MaybeUninit<NV_ENC_PRESET_CONFIG>,
     handle: Handle,
     input: Handle,
     output: Handle,
@@ -116,7 +120,7 @@ impl NvEncoder {
             || width % 2 != 0
             || height % 2 != 0
             || !(1..=240).contains(&fps)
-            || bitrate == 0
+            || bitrate < fps
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -139,20 +143,23 @@ impl NvEncoder {
         let mut this = Self {
             width,
             height,
+            fps,
             frame: 0,
             api,
+            preset: MaybeUninit::zeroed(),
             handle: ptr::null_mut(),
             input: ptr::null_mut(),
             output: ptr::null_mut(),
             _lib: lib,
             _context: context,
         };
-        this.initialize(fps, bitrate)?;
+        this.initialize(bitrate)?;
         Ok(this)
     }
 
-    fn initialize(&mut self, fps: u32, bitrate: u32) -> io::Result<()> {
+    fn initialize(&mut self, bitrate: u32) -> io::Result<()> {
         let api = &self.api;
+        let fps = self.fps;
         let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
             version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
             deviceType: NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
@@ -172,8 +179,7 @@ impl NvEncoder {
                 &mut open,
                 &mut self.handle,
             ))?;
-            let mut preset = MaybeUninit::<NV_ENC_PRESET_CONFIG>::zeroed();
-            let raw = preset.as_mut_ptr();
+            let raw = self.preset.as_mut_ptr();
             (*raw).version = NV_ENC_PRESET_CONFIG_VER;
             (*raw).presetCfg.version = NV_ENC_CONFIG_VER;
             nv(required(api.nvEncGetEncodePresetConfigEx)?(
@@ -189,10 +195,6 @@ impl NvEncoder {
             (*config).profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
             let rc = &mut (*config).rcParams;
             rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-            rc.averageBitRate = bitrate;
-            rc.maxBitRate = bitrate;
-            rc.vbvBufferSize = (bitrate / fps) * 2;
-            rc.vbvInitialDelay = rc.vbvBufferSize;
             rc.set_enableLookahead(0);
             rc.lookaheadDepth = 0;
             rc.set_zeroReorderDelay(1);
@@ -205,21 +207,8 @@ impl NvEncoder {
                     NV_ENC_H264_ENTROPY_CODING_MODE::NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
             }
             h264.set_repeatSPSPPS(1);
-            let mut init = NV_ENC_INITIALIZE_PARAMS {
-                version: NV_ENC_INITIALIZE_PARAMS_VER,
-                encodeGUID: NV_ENC_CODEC_H264_GUID,
-                presetGUID: NV_ENC_PRESET_P1_GUID,
-                encodeWidth: self.width,
-                encodeHeight: self.height,
-                darWidth: self.width,
-                darHeight: self.height,
-                frameRateNum: fps,
-                frameRateDen: 1,
-                enablePTD: 1,
-                encodeConfig: config,
-                tuningInfo: TUNING,
-                ..Default::default()
-            };
+            let mut preset = self.preset;
+            let mut init = self.params(&mut preset, bitrate);
             nv(required(api.nvEncInitializeEncoder)?(
                 self.handle,
                 &mut init,
@@ -247,6 +236,57 @@ impl NvEncoder {
             self.output = output.bitstreamBuffer;
         }
         Ok(())
+    }
+
+    fn params(
+        &self,
+        preset: &mut MaybeUninit<NV_ENC_PRESET_CONFIG>,
+        bitrate: u32,
+    ) -> NV_ENC_INITIALIZE_PARAMS {
+        // SAFETY: only called after nvEncGetEncodePresetConfigEx succeeded.
+        // The config pointer refers to a local copy of the preset that
+        // outlives the immediate synchronous SDK call.
+        let config = unsafe {
+            let config = &raw mut (*preset.as_mut_ptr()).presetCfg;
+            let rc = &mut (*config).rcParams;
+            rc.averageBitRate = bitrate;
+            rc.maxBitRate = bitrate;
+            rc.vbvBufferSize = (bitrate / self.fps).saturating_mul(2);
+            rc.vbvInitialDelay = rc.vbvBufferSize;
+            config
+        };
+        NV_ENC_INITIALIZE_PARAMS {
+            version: NV_ENC_INITIALIZE_PARAMS_VER,
+            encodeGUID: NV_ENC_CODEC_H264_GUID,
+            presetGUID: NV_ENC_PRESET_P1_GUID,
+            encodeWidth: self.width,
+            encodeHeight: self.height,
+            darWidth: self.width,
+            darHeight: self.height,
+            frameRateNum: self.fps,
+            frameRateDen: 1,
+            enablePTD: 1,
+            encodeConfig: config,
+            tuningInfo: TUNING,
+            ..Default::default()
+        }
+    }
+
+    pub fn set_bitrate(&mut self, bitrate: u32) -> io::Result<()> {
+        if bitrate < self.fps {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let reconfigure = required(self.api.nvEncReconfigureEncoder)?;
+        let mut preset = self.preset;
+        let mut params = NV_ENC_RECONFIGURE_PARAMS {
+            version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reInitEncodeParams: self.params(&mut preset, bitrate),
+            // Leave resetEncoder and forceIDR clear to preserve predictions.
+            ..Default::default()
+        };
+        // SAFETY: same capture thread and live encoder, between frames with
+        // no outstanding bitstream or input locks.
+        unsafe { nv(reconfigure(self.handle, &mut params)) }
     }
 
     pub fn encode(&mut self, frame: &RgbImage) -> io::Result<Vec<u8>> {
@@ -365,6 +405,14 @@ mod tests {
         let mut enc = NvEncoder::new(1280, 720, 60, 8_000_000).unwrap();
         let mut dec = openh264::decoder::Decoder::new().unwrap();
         for n in 0..5 {
+            if n == 2 {
+                // Simulate an older driver with no dynamic rate control.
+                enc.api.nvEncReconfigureEncoder = None;
+                assert_eq!(
+                    enc.set_bitrate(4_000_000).unwrap_err().kind(),
+                    io::ErrorKind::Unsupported
+                );
+            }
             let frame = RgbImage::from_pixel(1280, 720, image::Rgb([30, 80, 120 + n * 10]));
             let bytes = enc.encode(&frame).unwrap();
             let image = dec.decode(&bytes).unwrap().unwrap();

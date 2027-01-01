@@ -593,6 +593,10 @@ pub fn install(ui: &App) {
         app.set_muted(false);
         app.set_message("".into());
         app.set_stats("".into());
+        app.set_response_ms(0);
+        app.set_window_frames(0);
+        app.set_target_kbps(0);
+        app.set_adapted(false);
         app.set_audio_failed(false);
         app.set_stage(1);
         let ui = weak.clone();

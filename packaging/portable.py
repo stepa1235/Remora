@@ -12,7 +12,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS = ("README.md", "TESTING.md", "LICENSE")
+DOCS = ("README.md", "README.en.md", "TESTING.md", "TESTING.en.md", "LICENSE")
 
 
 def check_binary(path, platform):

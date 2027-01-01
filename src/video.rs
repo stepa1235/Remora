@@ -11,7 +11,14 @@ use openh264::{
     },
     formats::{YUVSlices, YUVSource},
 };
-use std::io;
+use openh264_sys2::{
+    ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, SBitrateInfo, SPATIAL_LAYER_0,
+    SPATIAL_LAYER_ALL, cmResultSuccess,
+};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use yuv::{
     YuvChromaSubsampling, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange,
     YuvStandardMatrix, rgb_to_yuv420, yuv420_to_rgb,
@@ -40,14 +47,31 @@ struct Software {
     planes: YuvPlanarImageMut<'static, u8>,
     frame: u64,
     fps: u32,
+    last_output: Instant,
+    skipped: bool,
 }
 
 impl Software {
     fn new(w: u32, h: u32, fps: u32, bitrate: u32) -> io::Result<Self> {
         // OpenH264's rate controller accepts 1–60 fps.
         let fps = fps.min(60);
+        Ok(Self {
+            encoder: Self::encoder(fps, bitrate)?,
+            planes: YuvPlanarImageMut::alloc(w, h, YuvChromaSubsampling::Yuv420),
+            frame: 0,
+            fps,
+            last_output: Instant::now(),
+            skipped: false,
+        })
+    }
+
+    fn encoder(fps: u32, bitrate: u32) -> io::Result<H264Encoder> {
         let config = EncoderConfig::new()
-            .usage_type(UsageType::ScreenContentRealTime)
+            // ScreenContentRealTime forces scene detection and can emit an
+            // IDR for every panning frame, starving the stream after a rate
+            // drop. Keep periodic IDRs while allowing motion prediction.
+            .usage_type(UsageType::CameraVideoRealTime)
+            .scene_change_detect(false)
             .profile(Profile::Baseline)
             .complexity(Complexity::Low)
             .adaptive_quantization(false)
@@ -58,17 +82,48 @@ impl Software {
             .skip_frames(true)
             .intra_frame_period(IntraFramePeriod::from_num_frames(fps * 2))
             .vui(VuiConfig::bt601());
-        let encoder = H264Encoder::with_api_config(OpenH264API::from_source(), config)
-            .map_err(io::Error::other)?;
-        Ok(Self {
-            encoder,
-            planes: YuvPlanarImageMut::alloc(w, h, YuvChromaSubsampling::Yuv420),
-            frame: 0,
-            fps,
-        })
+        H264Encoder::with_api_config(OpenH264API::from_source(), config).map_err(io::Error::other)
     }
 
-    fn encode(&mut self, frame: &RgbImage) -> io::Result<Option<Vec<u8>>> {
+    fn set_bitrate(&mut self, bitrate: u32, ceiling: u32) -> io::Result<()> {
+        // The wrapper does not initialize its native encoder until encode_at.
+        if self.frame == 0 {
+            self.encoder = Self::encoder(self.fps, bitrate)?;
+            return Ok(());
+        }
+        // An encoder that started after a downshift (e.g. GPU fallback)
+        // has a lower per-layer maximum. Allow recovery up to the profile
+        // ceiling before changing the target for our single spatial layer.
+        for (option, layer, bps) in [
+            (ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_0, ceiling),
+            (ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL, bitrate),
+        ] {
+            let mut info = SBitrateInfo {
+                iLayer: layer,
+                iBitrate: bps as i32,
+            };
+            // SAFETY: both options consume an SBitrateInfo synchronously.
+            // We own the initialized encoder between frames, change no
+            // dimensions or format and never borrow the previous output.
+            let status = unsafe {
+                self.encoder
+                    .raw_api()
+                    .set_option(option, (&raw mut info).cast())
+            };
+            if status != cmResultSuccess {
+                return Err(io::Error::other(format!("OpenH264 bitrate: {status}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_at(&mut self, frame: &RgbImage, now: Instant) -> io::Result<Option<Vec<u8>>> {
+        // A still PipeWire source can repeat its last picture only once
+        // per second. Rate control may skip dozens of frames after a large
+        // rate change. Keep video and ACKs alive before the session timeout.
+        if self.skipped && now.duration_since(self.last_output) >= Duration::from_secs(3) {
+            self.encoder.force_intra_frame();
+        }
         let p = &mut self.planes;
         rgb_to_yuv420(
             p,
@@ -94,6 +149,10 @@ impl Software {
             .encoder
             .encode_at(&source, ts)
             .map_err(io::Error::other)?;
+        self.skipped = output.frame_type() == FrameType::Skip;
+        if !self.skipped {
+            self.last_output = now;
+        }
         match output.frame_type() {
             FrameType::Skip => Ok(None),
             FrameType::Invalid => Err(invalid("invalid OpenH264 frame")),
@@ -112,14 +171,30 @@ pub struct Encoder {
     size: (u32, u32),
     fps: u32,
     bitrate: u32,
+    ceiling: u32,
     backend: Backend,
 }
 
 impl Encoder {
+    #[cfg(test)]
     pub fn new(w: u32, h: u32, fps: u32, bitrate_bps: u32, prefer_nvenc: bool) -> io::Result<Self> {
+        Self::with_rate(w, h, fps, bitrate_bps, bitrate_bps, prefer_nvenc)
+    }
+
+    // Initialize directly at the adapted rate after a resize. A hardware
+    // driver can support encoding but reject dynamic reconfiguration.
+    pub fn with_rate(
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        ceiling: u32,
+        prefer_nvenc: bool,
+    ) -> io::Result<Self> {
         if !valid_size(w, h)
             || !(1..=240).contains(&fps)
-            || !(1..=i32::MAX as u32).contains(&bitrate_bps)
+            || !(fps..=ceiling).contains(&bitrate_bps)
+            || ceiling > i32::MAX as u32
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -130,6 +205,7 @@ impl Encoder {
             size: (w, h),
             fps,
             bitrate: bitrate_bps,
+            ceiling,
             backend: Backend::Jpeg,
         };
         if prefer_nvenc && let Ok(nv) = NvEncoder::new(w, h, fps, bitrate_bps) {
@@ -138,6 +214,26 @@ impl Encoder {
             this.start_software();
         }
         Ok(this)
+    }
+
+    /// Change the rate between pictures. Keep the current encoder and target
+    /// if a driver rejects dynamic reconfiguration. A later encode failure
+    /// still goes through the normal fallback path at the last accepted rate.
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> io::Result<()> {
+        // Rate control needs at least one bit per frame.
+        if !(self.fps..=self.ceiling).contains(&bitrate_bps) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if bitrate_bps == self.bitrate {
+            return Ok(());
+        }
+        match &mut self.backend {
+            Backend::Nvidia(nv) => nv.set_bitrate(bitrate_bps)?,
+            Backend::Cpu(cpu) => cpu.set_bitrate(bitrate_bps, self.ceiling)?,
+            Backend::Jpeg => {}
+        }
+        self.bitrate = bitrate_bps;
+        Ok(())
     }
 
     fn start_software(&mut self) {
@@ -177,10 +273,14 @@ impl Encoder {
         loop {
             let encoded = match &mut self.backend {
                 Backend::Nvidia(nv) => nv.encode(frame).map(Some),
-                Backend::Cpu(cpu) => cpu.encode(frame),
+                Backend::Cpu(cpu) => cpu.encode_at(frame, Instant::now()),
                 Backend::Jpeg => {
                     let mut data = Vec::new();
-                    JpegEncoder::new_with_quality(&mut data, 78)
+                    // JPEG has no bitrate controller. Map the fraction of
+                    // the target to a bounded 32–78 quality range.
+                    let quality =
+                        32 + (46 * u64::from(self.bitrate) / u64::from(self.ceiling)) as u8;
+                    JpegEncoder::new_with_quality(&mut data, quality)
                         .encode_image(frame)
                         .map_err(io::Error::other)?;
                     Ok(Some(data))
@@ -471,7 +571,120 @@ mod bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Scene;
     use image::Rgb;
+
+    fn changing_rate(nvidia: bool) {
+        const HIGH: u32 = 4_000_000;
+        const LOW: u32 = 600_000;
+        const FRAMES: u32 = 36;
+        let name = if nvidia { "NVENC" } else { "OpenH264" };
+        let scene = Scene::new(640, 360);
+        // Start below the profile ceiling as after a resolution change.
+        let mut tx = Encoder::new(640, 360, 60, 6_000_000, nvidia).unwrap();
+        let mut rx = Decoder::new();
+        let mut bytes = [0; 3];
+        let mut decoded = [0; 3];
+        let mut keyframes = Vec::new();
+        // All three intervals fit inside the initial 120-frame GOP.
+        for (i, bps) in [HIGH, LOW, HIGH].into_iter().enumerate() {
+            for n in 0..FRAMES {
+                let index = i as u32 * FRAMES + n;
+                tx.set_bitrate(bps).unwrap();
+                let frame = tx.encode(&scene.at(index)).unwrap();
+                assert_eq!(tx.name(), name);
+                let Some(packet) = frame else { continue };
+                let image = rx.decode(tx.codec(), &packet).unwrap().unwrap();
+                assert_eq!((image.width(), image.height()), (640, 360));
+                rx.recycle(Some(image));
+                if openh264::nal_units(&packet).any(|nal| nal[3] & 31 == 5) {
+                    keyframes.push(index);
+                }
+                bytes[i] += packet.len();
+                decoded[i] += 1;
+            }
+        }
+        println!("{name}: bytes={bytes:?} decoded={decoded:?} IDR={keyframes:?}");
+        assert_eq!(keyframes, [0]);
+        if nvidia {
+            assert_eq!(decoded, [FRAMES; 3]);
+        } else {
+            // OpenH264 may skip to respect the limit. Check it keeps
+            // emitting pictures and promptly recovers its cadence.
+            assert!(decoded[1] >= FRAMES / 4);
+            assert!(decoded[0].min(decoded[2]) >= FRAMES * 3 / 4);
+        }
+        assert!(bytes[1] * 4 < bytes[0].min(bytes[2]) * 3);
+    }
+
+    #[test]
+    fn software_lowers_and_restores_rate_in_one_gop() {
+        changing_rate(false);
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA driver and supported GPU"]
+    fn nvenc_lowers_and_restores_rate_in_one_gop() {
+        changing_rate(true);
+    }
+
+    #[test]
+    fn software_can_start_at_a_lower_rate_and_reject_invalid_updates() {
+        assert!(Encoder::with_rate(320, 180, 30, 500_000, 499_999, false).is_err());
+        let mut tx = Encoder::with_rate(320, 180, 30, 500_000, 2_000_000, false).unwrap();
+        let scene = Scene::new(320, 180);
+        let mut rx = Decoder::new();
+        let first = tx.encode(&scene.at(0)).unwrap().unwrap();
+        assert!(rx.decode(tx.codec(), &first).unwrap().is_some());
+        for rate in [0, 1, 2_000_001, u32::MAX] {
+            assert_eq!(
+                tx.set_bitrate(rate).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(tx.bitrate, 500_000);
+        }
+        tx.set_bitrate(2_000_000).unwrap();
+        let next = tx.encode(&scene.at(1)).unwrap().unwrap();
+        assert_eq!(tx.name(), "OpenH264");
+        assert!(rx.decode(tx.codec(), &next).unwrap().is_some());
+    }
+
+    #[test]
+    fn slow_still_source_keeps_producing_decodable_pictures_after_a_rate_cut() {
+        let scene = Scene::new(2560, 1440);
+        let still = scene.at(0);
+        let mut tx = Software::new(2560, 1440, 60, 18_000_000).unwrap();
+        let mut rx = Decoder::new();
+        let start = Instant::now();
+        let first = tx.encode_at(&scene.at(5), start).unwrap().unwrap();
+        assert!(rx.decode(Codec::H264, &first).unwrap().is_some());
+        tx.set_bitrate(2_120_000, 18_000_000).unwrap();
+        let mut previous = 0;
+        for second in 1..=12 {
+            let now = start + Duration::from_secs(second);
+            if let Some(packet) = tx.encode_at(&still, now).unwrap() {
+                let picture = rx.decode(Codec::H264, &packet).unwrap().unwrap();
+                rx.recycle(Some(picture));
+                previous = second;
+            }
+            assert!(second - previous < 3, "video stalled at {second} seconds");
+        }
+    }
+
+    #[test]
+    fn new_encoder_idr_resizes_an_existing_decoder() {
+        let mut rx = Decoder::new();
+        for (w, h) in [(640, 360), (320, 180), (360, 640), (640, 360)] {
+            let mut tx = Encoder::new(w, h, 60, 10_000_000, false).unwrap();
+            tx.set_bitrate(600_000).unwrap();
+            let packet = tx.encode(&Scene::new(w, h).at(0)).unwrap().unwrap();
+            assert_eq!(tx.name(), "OpenH264");
+            validate_annex_b(&packet, true).unwrap();
+            let frame = rx.decode(tx.codec(), &packet).unwrap().unwrap();
+            assert_eq!((frame.width(), frame.height()), (w, h));
+            rx.recycle(Some(frame));
+        }
+    }
 
     #[test]
     fn software_round_trip_uses_h264_and_handles_padded_strides() {
@@ -510,10 +723,15 @@ mod tests {
     fn jpeg_fallback_round_trip() {
         let mut tx = Encoder::new(320, 180, 60, 1_000_000, false).unwrap();
         tx.backend = Backend::Jpeg;
-        let data = tx.encode(&RgbImage::new(320, 180)).unwrap().unwrap();
+        let frame = Scene::new(320, 180).at(0);
+        let data = tx.encode(&frame).unwrap().unwrap();
         assert_eq!(tx.codec(), Codec::Jpeg);
         let image = Decoder::new().decode(tx.codec(), &data).unwrap().unwrap();
         assert_eq!((image.width(), image.height()), (320, 180));
+        tx.set_bitrate(100_000).unwrap();
+        assert!(tx.encode(&frame).unwrap().unwrap().len() < data.len());
+        tx.set_bitrate(1_000_000).unwrap();
+        assert_eq!(tx.encode(&frame).unwrap().unwrap(), data);
     }
 
     #[test]

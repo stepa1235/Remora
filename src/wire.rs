@@ -4,16 +4,19 @@ use crate::connection::Stream;
 use std::{
     io::{self, Read, Write},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 60 * 1024;
 const TAG: usize = 16;
+const HEADER: usize = 4 + TAG;
 
 pub struct Wire {
     socket: Stream,
     transport: Arc<Mutex<snow::TransportState>>,
     scratch: Vec<u8>,
+    setup_round_trip: Duration,
 }
 
 fn invalid(error: snow::Error) -> io::Error {
@@ -54,15 +57,24 @@ pub fn handshake(
     // In PSK mode the first empty payload also carries an authentication tag.
     let mut record = [0; 128];
     let first = if invitation.is_some() { 32 + TAG } else { 32 };
+    // Both roles already have one request/response pair here. Use it as a
+    // rough initial estimate, excluding accept(), the first read on the
+    // owner, and all time spent waiting for humans to compare the code.
+    let mut started = None;
+    let mut setup_round_trip = Duration::ZERO;
     for size in [first, 96, 64] {
         if state.is_my_turn() {
             let n = state.write_message(&[], &mut record).map_err(invalid)?;
             if n != size {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            started = Some(Instant::now());
             socket.write_all(&record[..n])?;
         } else {
             socket.read_exact(&mut record[..size])?;
+            if let Some(sent) = started {
+                setup_round_trip = sent.elapsed();
+            }
             state
                 .read_message(&record[..size], &mut [0; 128])
                 .map_err(invalid)?;
@@ -79,7 +91,8 @@ pub fn handshake(
         Wire {
             socket,
             transport: Arc::new(Mutex::new(transport)),
-            scratch: vec![0; CHUNK + TAG],
+            scratch: vec![0; HEADER + CHUNK + TAG],
+            setup_round_trip,
         },
         code,
     ))
@@ -91,6 +104,10 @@ pub struct Writer(Wire);
 pub struct Reader(Wire);
 
 impl Writer {
+    pub fn setup_round_trip(&self) -> Duration {
+        self.0.setup_round_trip
+    }
+
     pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
         self.0.send(data)
     }
@@ -112,6 +129,7 @@ impl Wire {
             socket: self.socket.try_clone()?,
             transport: Arc::clone(&self.transport),
             scratch: vec![0; CHUNK + TAG],
+            setup_round_trip: self.setup_round_trip,
         };
         Ok((Writer(self), Reader(reader)))
     }
@@ -124,23 +142,37 @@ impl Wire {
                 "message too large",
             ));
         }
-        self.send_record(&(data.len() as u32).to_be_bytes())?;
-        for chunk in data.chunks(CHUNK) {
+        // Keep the authenticated records identical to earlier clients, but
+        // hand the header and first chunk to TCP/QUIC in a single write.
+        // This also avoids a separate tiny write for every ACK/input/Opus.
+        let mut chunks = data.chunks(CHUNK);
+        self.send_records(&(data.len() as u32).to_be_bytes(), chunks.next())?;
+        for chunk in chunks {
             self.send_record(chunk)?;
         }
         Ok(())
     }
 
     fn send_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.send_records(bytes, None)
+    }
+
+    fn send_records(&mut self, first: &[u8], second: Option<&[u8]>) -> io::Result<()> {
         // Never hold the Noise state while waiting for the peer or network.
         let n = {
             let mut state = self
                 .transport
                 .lock()
                 .map_err(|_| io::Error::other("transport unavailable"))?;
-            state
-                .write_message(bytes, &mut self.scratch)
-                .map_err(invalid)?
+            let mut used = state
+                .write_message(first, &mut self.scratch)
+                .map_err(invalid)?;
+            if let Some(payload) = second {
+                used += state
+                    .write_message(payload, &mut self.scratch[used..])
+                    .map_err(invalid)?;
+            }
+            used
         };
         self.socket.write_all(&self.scratch[..n])
     }

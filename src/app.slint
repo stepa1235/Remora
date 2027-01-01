@@ -5,6 +5,15 @@ import { Viewer } from "viewer.slint";
 
 export enum ShareKind { ip, link, id }
 
+component Metric inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 5px;
+    horizontal-stretch: 1;
+    Body { text: root.label; font-size: 13px; color: #aba7bb; }
+    Heading { text: root.value; font-size: 20px; font-weight: 580; }
+}
+
 component CopyTarget inherits HorizontalLayout {
     in property <string> value;
     in property <bool> ru;
@@ -74,6 +83,10 @@ export component App inherits Window {
     in property <bool> audio-failed;
     in property <bool> muted;
     in property <string> stats;
+    in property <int> response-ms;
+    in property <int> window-frames;
+    in property <int> target-kbps;
+    in property <bool> adapted;
     in property <string> code;
     in property <string> version;
     in-out property <bool> auto-check: true;
@@ -224,7 +237,7 @@ export component App inherits Window {
                     current-index <=> root.profile; selected(value) => { root.save(); }
                 }
                 Choice { text: ru ? "Использовать NVIDIA NVENC, если доступно" : "Prefer NVIDIA NVENC when available"; checked <=> root.hardware; toggled => {root.save();} }
-                Body { font-size: 13px; text: ru ? "Профиль задаёт пределы разрешения и частоты кадров. Если NVENC недоступен, используется процессор." : "Profiles set upper limits. CPU encoding is used if NVENC is unavailable."; }
+                Body { font-size: 13px; text: ru ? "Профиль задаёт максимальное разрешение и FPS. Битрейт зависит от сети. Без NVENC видео кодирует процессор." : "Profiles set the maximum resolution and FPS. Bitrate adjusts to the connection. When NVENC is unavailable, the CPU encodes video."; }
                 Rectangle {height: 1px; background: #303038;}
                 Body { text: ru ? "Панель сеанса" : "Session toolbar"; }
                 ComboBox {
@@ -391,6 +404,38 @@ export component App inherits Window {
             checked <=> root.sound-grant;
         }
         if stage == 4 : Body { text: root.stats == "" ? (ru ? "Подготовка видео…" : "Preparing video…") : root.stats; color: #c5b6eb; }
+        if stage == 4 && host && root.response-ms > 0 : Rectangle {
+            height: 92px;
+            border-radius: 12px;
+            background: #1b1b23;
+            border-width: 1px;
+            border-color: #30303b;
+            HorizontalLayout {
+                padding: 18px;
+                spacing: 20px;
+                Metric {
+                    label: root.ru ? "Отклик кадра" : "Frame response";
+                    value: root.response-ms + (root.ru ? " мс" : " ms");
+                }
+                Rectangle { width: 1px; background: #33313f; }
+                Metric {
+                    label: root.ru ? "Кадров в пути" : "Frames in flight";
+                    value: (root.ru ? "до " : "up to ") + root.window-frames;
+                }
+                if root.target-kbps > 0 : Rectangle { width: 1px; background: #33313f; }
+                if root.target-kbps > 0 : Metric {
+                    label: root.ru ? "Цель H.264" : "H.264 target";
+                    value: Math.round(root.target-kbps / 100) / 10 + (root.ru ? " Мбит/с" : " Mb/s");
+                }
+            }
+        }
+        if stage == 4 && host && root.response-ms > 0 : Body {
+            text: root.adapted ?
+                (root.ru ? "Качество видео временно снижено, чтобы уменьшить задержку." : "Video quality is temporarily reduced to limit delay.") :
+                (root.ru ? "Отклик включает передачу кадра, обработку у зрителя и обратный ответ." : "Frame response includes delivery, viewer processing and the return trip.");
+            color: root.adapted ? #c5b6eb : #aaaab6;
+            font-size: 13px;
+        }
         if stage == 4 && host : Body {
             color: interactive ? #ffb47a : #b6b6c4;
             text: interactive ? (ru ? "Собеседник управляет компьютером" : "Peer has control") : (ru ? "Только просмотр" : "View only");

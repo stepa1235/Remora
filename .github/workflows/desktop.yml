@@ -136,7 +136,7 @@ jobs:
             throw "Unexpected Windows version information"
           }
           New-Item -ItemType Directory -Path dist/windows -Force
-          Copy-Item $exe.FullName, README.md, TESTING.md, LICENSE -Destination dist/windows/
+          Copy-Item $exe.FullName, README.md, README.en.md, TESTING.md, TESTING.en.md, LICENSE -Destination dist/windows/
 
       - name: Stage Linux files with executable permissions
         if: runner.os == 'Linux'

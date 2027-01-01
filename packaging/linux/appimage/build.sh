@@ -77,7 +77,9 @@ install -Dm644 "$here/remora.desktop" "$app/usr/share/applications/remora.deskto
 install -Dm644 "$root/assets/remora.svg" "$app/$icons/scalable/apps/remora.svg"
 install -Dm644 "$root/LICENSE" "$app/usr/share/licenses/remora/LICENSE"
 install -Dm644 "$tmp/runtime-LICENSE" "$app/usr/share/licenses/remora/runtime-LICENSE"
-install -Dm644 "$root/README.md" "$app/usr/share/doc/remora/README.md"
+for doc in README.md README.en.md TESTING.md TESTING.en.md; do
+    install -Dm644 "$root/$doc" "$app/usr/share/doc/remora/$doc"
+done
 mkdir -p "$app/$icons/256x256/apps"
 rsvg-convert -w 256 -h 256 -o "$app/$icons/256x256/apps/remora.png" "$root/assets/remora.svg"
 ln -s usr/bin/remora "$app/AppRun"

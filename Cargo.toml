@@ -1,6 +1,6 @@
 [package]
 name = "remora"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-only"
 
@@ -10,6 +10,7 @@ if-addrs = "0.16"
 libloading = "0.8.9"
 nvidia-video-codec-sdk = { version = "0.4.0", features = ["ci-check"] }
 openh264 = "0.9.10"
+openh264-sys2 = "0.9.10"
 opus = "0.4"
 yuv = {version = "0.8", default-features = false, features = ["sse", "avx"] }
 crossbeam-channel = "0.5"
