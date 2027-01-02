@@ -675,7 +675,7 @@ pub fn install(ui: &App) {
             let mut decision = slot.grant.lock().unwrap();
             if decision.is_none() && slot.check().is_ok() {
                 *decision = Some(Grants {
-                    control: app.get_host() && !slot.options.portal && app.get_grant(),
+                    control: app.get_host() && app.get_grant(),
                     audio: app.get_host() && app.get_sound_grant(),
                 });
                 app.set_stage(3);

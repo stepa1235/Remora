@@ -4,7 +4,9 @@
 
 Remora is an open-source app for sharing and controlling a desktop on Windows and Linux. It uses your system language by default. You can switch between English and Russian in **Settings**. You can connect without an account.
 
-**0.7.0 preview.** To connect across networks, choose **Get an ID** on the computer sharing its screen. The two computers try a direct QUIC connection first. Versions 0.6.0 and 0.7.0 can use QUIC together. If UDP is unavailable, the clients try direct TCP. Both people must compare a code and approve each session.
+**0.8.0 preview.** If you use GNOME or KDE with Wayland, you can now grant the viewer mouse and keyboard access through the system portal. Both computers need Remora 0.8 or later for this feature. [See the permission steps](#sharing-through-the-wayland-portal).
+
+To connect across networks, choose **Get an ID** on the computer sharing its screen. Versions 0.6.0 through 0.8.0 can connect directly over QUIC. If UDP is unavailable, the clients try direct TCP. Both people must compare a code and approve each session.
 
 ## Install Remora
 
@@ -37,14 +39,16 @@ TCP requires a direct route to port 48952 on the host. IP addresses, links and c
 ## Approve, control and stop sharing
 
 1. **Compare all three groups of the code** over a voice call with someone you know. Select **Decline** if the codes differ or you don’t recognize the other person. You have one minute to approve. Remora waits for both approvals before it opens any capture or input devices.
-2. The default is **View only**. Before approving, the host can separately select **Allow mouse and keyboard for this session** and **Share system audio**. When the codes match, the host selects **Codes match • Share** and the viewer selects **Codes match**. If the system asks, choose a monitor to share.
+2. Every session starts with both optional permissions off. Before approving, the host can separately select **Allow mouse and keyboard for this session** and **Share system audio**. When the codes match, the host selects **Codes match • Share** and the viewer selects **Codes match**. If the system asks, choose a monitor to share.
 3. If the host allowed control, click the image in the viewer to start sending input. Switching to another window releases held keys and mouse buttons. Click the image again to resume control.
 4. Press **F8** to show or hide the viewer toolbar. Under **Settings → Session toolbar**, choose **Auto-hide**, **Floating** or **Show with F8**. Drag the top row to move the floating toolbar. The host can select **Revoke control** or **Stop audio** while video continues. To grant either permission again, start a new session.
 5. Select **Stop** or close the window to end the session. If a system tray is available, closing the window leaves the app in the tray. **Launch at login** is off by default. Starting Remora alone does not open a listening port.
 
 ## What the server sees
 
-IP addresses and links connect the computers directly without contacting the ID service. For an ID, Remora contacts the official service over HTTPS on port 48954. If the primary address is unreachable, the client asks `lumigrid.ru` for another address of the same server. This request contains no ID or key.
+IP addresses and links connect the computers directly without contacting the ID service. For an ID, Remora checks the official service over HTTPS on port 48954. If the primary check takes more than 400 ms or fails sooner, the client asks `lumigrid.ru` for another address of the same server and checks that address too. If the alternate address responds first, Remora caches it in memory for up to five minutes and tries it first next time.
+
+These availability checks contain no ID or key. Only the first working route handles the ID request. Remora never repeats a lookup on the other route if the reply is lost. In that case, ask the host for a new ID.
 
 The service keeps the host’s public IPv4 address, a one-time connection key and a value for verifying cancellation requests in memory. When UDP is available, it also stores the public port and the session’s public certificate. UDP probes to port 48954 contain no ID or secret. The service accepts only the address and port it observes on the incoming probe. Each port verification is valid once for up to 15 seconds.
 
@@ -56,7 +60,7 @@ Remora has yet to undergo an independent security audit. This preview has no acc
 
 ## Video, audio and input
 
-Choose a **Sharing profile** on the host. Remora preserves the source aspect ratio and never enlarges the desktop before encoding. Version 0.7.0 adjusts the video bitrate to connection conditions. The actual frame rate depends on capture speed, both computers and the network. The toolbar shows the codec, resolution, processed frames per second and measured video bitrate.
+Choose a **Sharing profile** on the host. Remora preserves the source aspect ratio and never enlarges the desktop before encoding. The actual frame rate depends on capture speed, both computers and the network. The toolbar shows the codec, resolution, processed frames per second and measured video bitrate.
 
 | Profile | Maximum resolution | Maximum FPS | Target H.264 bitrate |
 | --- | --- | ---: | ---: |
@@ -65,7 +69,7 @@ Choose a **Sharing profile** on the host. Remora preserves the source aspect rat
 | Detail | 2560 × 1440 | 60 | 18 Mb/s |
 | Economy | 1280 × 720 | 30 | 3 Mb/s |
 
-The host adjusts how many frames it sends before waiting for a reply. If delivery slows, it reduces the target bitrate. If bandwidth stays low or frames take too long to arrive, it can also reduce the resolution to 720p or 360p. Quality recovers gradually when the link improves. Only the computer sharing its screen needs version 0.7.0 for these adjustments.
+The host adjusts how many frames it sends before waiting for a reply. If delivery slows, it reduces the target bitrate. If bandwidth stays low or frames take too long to arrive, it can also reduce the resolution to 720p or 360p. Quality recovers gradually when the link improves. Only the computer sharing its screen needs version 0.7.0 or later for these adjustments.
 
 **Frame response** on the host shows the mean time from starting to send a frame to receiving the viewer’s acknowledgment. This includes transmission, decoding, updating the frame in the viewer app and the return trip. It excludes capture, encoding and monitor latency. **Frames in flight** shows the current limit on unacknowledged frames. **H.264 target** is the encoder’s target bitrate. A still desktop can use far less bandwidth.
 
@@ -79,12 +83,22 @@ The host adjusts how many frames it sends before waiting for a reply. If deliver
 | --- | --- | --- |
 | Windows x64 | Primary monitor via DXGI Desktop Duplication with GDI fallback. Protected screens and privilege elevation are unsupported. | WASAPI loopback |
 | Wayland on Hyprland or Sway | One unrotated monitor via wlr-screencopy. Control requires virtual keyboard and pointer support. | PulseAudio or PipeWire with PulseAudio compatibility |
-| Wayland on GNOME or KDE | Pick a monitor through the system ScreenCast dialog and PipeWire. View only. | Same as Hyprland |
+| Wayland on GNOME or KDE | One monitor via the ScreenCast portal and PipeWire. Optional control requires the RemoteDesktop portal and Remora 0.8 or later on both computers. | Same as Hyprland |
 | Linux X11 | One monitor with RandR 1.5 and XFixes. Control requires XTEST. | Same as Hyprland |
 
-On GNOME, KDE and other Wayland desktops that use the system picker, choose one display within a minute of approval. Cancelling the picker or revoking permission ends the session, including audio. The desktop needs a working ScreenCast portal and support for frames in system memory. Tests with a virtual portal do not establish compatibility with every GNOME and KDE version.
+On Hyprland, Remora defaults to Slint’s software renderer to keep the interface responsive on hidden workspaces.
 
-If input is unavailable, the viewer can still watch. On Hyprland, Remora defaults to Slint’s software renderer to keep the interface responsive on hidden workspaces.
+### Sharing through the Wayland portal
+
+On GNOME, KDE and other Wayland desktops that use the system picker, the host needs a working ScreenCast portal and PipeWire support for frames in system memory. The picker opens only after both people approve in Remora. Choose one monitor within a minute.
+
+1. For **viewing only**, leave **Allow mouse and keyboard for this session** off. Use this option with a viewer running Remora 0.6 or 0.7. A control request to an older viewer ends the attempt before the system picker opens.
+2. For **control**, enable that option before approving in Remora. Allow both the pointer and keyboard in the system dialog. Remora requests these permissions for this session only. It never restores a previous grant.
+3. Check the host’s status. **Peer has control** means input is enabled. **Control unavailable. View only.** means the viewer can watch but cannot send input. This can happen when the portal supports only screen sharing, grants only one input device or omits reliable coordinates for the selected monitor.
+
+Selecting **Revoke control** in Remora keeps the video running. Cancelling the system dialog or revoking the system sharing permission ends the entire session, including audio. A declined request does not open a second picker.
+
+The automated checks use a simulated portal. Behavior on individual GNOME and KDE versions still needs testing on those desktops.
 
 ## Build from source
 

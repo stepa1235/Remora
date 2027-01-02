@@ -10,7 +10,12 @@ mod directory;
 mod events;
 #[cfg(any(test, feature = "smoke"))]
 mod fixture;
+#[cfg(not(feature = "smoke"))]
 mod input;
+// Cargo features are additive. Keep the desktop dependency in the manifest
+// while excluding the entire native input implementation from test clients.
+#[cfg(feature = "smoke")]
+use enigo as _;
 mod invite;
 #[cfg(all(target_os = "linux", not(feature = "smoke")))]
 mod linux_capture;

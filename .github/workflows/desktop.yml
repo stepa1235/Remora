@@ -101,6 +101,10 @@ jobs:
           timeout 45s xvfb-run -a "$bin" --smoke --id --quic --audio --control
           timeout 45s xvfb-run -a "$bin" --smoke --id --quic --early-reject
           timeout 45s xvfb-run -a "$bin" --smoke --id --quic --udp-blocked --control
+          timeout 45s xvfb-run -a "$bin" --smoke --portal
+          timeout 45s xvfb-run -a "$bin" --smoke --portal --id --quic --control --audio
+          timeout 45s xvfb-run -a "$bin" --smoke --portal --control --portal-view-only
+          timeout 45s xvfb-run -a "$bin" --smoke --portal --control --audio --portal-cancel
           timeout 45s xvfb-run -a "$bin" --smoke --withdraw
           timeout 45s xvfb-run -a "$bin" --smoke --early-reject
           timeout 50s xvfb-run -a python3 tests/interop.py --host "$bin" --viewer "$bin"
@@ -112,7 +116,7 @@ jobs:
         shell: pwsh
         run: |
           $bin = 'target/${{ matrix.target }}/release/remora.exe'
-          foreach ($flags in '--smoke', '--smoke --control --audio', '--smoke --invite --audio', '--smoke --invite --reject', '--smoke --id --control', '--smoke --id --quic --audio --control', '--smoke --id --quic --early-reject') {
+          foreach ($flags in '--smoke', '--smoke --control --audio', '--smoke --invite --audio', '--smoke --invite --reject', '--smoke --id --control', '--smoke --id --quic --audio --control', '--smoke --id --quic --early-reject', '--smoke --portal --control --audio', '--smoke --portal --control --portal-view-only') {
             $process = Start-Process -FilePath $bin -ArgumentList $flags -PassThru
             if (-not $process.WaitForExit(45000)) {
               $process.Kill()

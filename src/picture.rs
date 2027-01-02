@@ -162,7 +162,9 @@ use crate::linux_capture::{pipewire::Video, portal::Session};
 pub fn prefer_portal() -> bool {
     #[cfg(all(not(feature = "smoke"), target_os = "linux"))]
     return crate::linux_capture::prefer_portal();
-    #[cfg(any(feature = "smoke", not(target_os = "linux")))]
+    #[cfg(feature = "smoke")]
+    return std::env::args().any(|arg| arg == "--portal");
+    #[cfg(all(not(feature = "smoke"), not(target_os = "linux")))]
     false
 }
 
@@ -174,18 +176,6 @@ pub enum Prepared {
     Direct,
     #[cfg(all(not(feature = "smoke"), target_os = "linux"))]
     Selected(Box<Session>),
-}
-
-impl Prepared {
-    pub fn select(check: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
-        #[cfg(all(not(feature = "smoke"), target_os = "linux"))]
-        return Ok(Self::Selected(Box::new(Session::open(check)?)));
-        #[cfg(any(feature = "smoke", not(target_os = "linux")))]
-        {
-            let _ = check;
-            Err(io::ErrorKind::Unsupported.into())
-        }
-    }
 }
 
 #[cfg(not(feature = "smoke"))]

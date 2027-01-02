@@ -137,7 +137,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if flag("--peer-host") || flag("--peer-viewer") {
         return peer::run(flag("--peer-host"), flag("--nvenc"));
     }
-    let control = flag("--control");
+    let portal = flag("--portal");
+    let requested = flag("--control");
+    let partial = flag("--portal-view-only");
+    let cancel_picker = flag("--portal-cancel");
+    assert!(!partial || (portal && requested));
+    assert!(!cancel_picker || portal);
+    let control = requested && !partial;
     let invite = flag("--invite");
     let by_id = flag("--id");
     assert!(!(invite && by_id));
@@ -270,7 +276,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         println!("PASS direct {expected}");
                         assert_eq!(viewer.get_code().len(), 14);
                         assert!(!host.get_grant() && !host.get_sound_grant());
-                        host.set_grant(control);
+                        assert_eq!(host.get_portal_mode(), portal);
+                        host.set_grant(requested);
                         host.set_sound_grant(audio);
                         snapshot(&host, "confirm");
                         if early_reject {
@@ -297,7 +304,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             set(-1);
                         }
                     }
-                    (-1, (4, 4)) if viewer.get_frame().size().width == width => {
+                    (-1, (5, 5)) => {
+                        assert!(portal);
+                        assert_eq!(count, 0);
+                        assert!(RECEIVED.lock().unwrap().is_empty());
+                        assert_eq!(viewer.get_frame().size().width, 0);
+                        assert!(!host.get_interactive() && !viewer.get_interactive());
+                        snapshot(&host, "picker");
+                        println!("PASS waiting for system permission");
+                        if cancel_picker {
+                            viewer.invoke_stop();
+                            set(-2);
+                        } else {
+                            set(-6);
+                        }
+                    }
+                    (phase @ (-6 | -1), (4, 4)) if viewer.get_frame().size().width == width => {
+                        assert_eq!(phase == -6, portal);
+                        assert!(!cancel_picker);
+                        assert_eq!(host.get_interactive(), control);
+                        assert_eq!(host.get_grant(), requested);
                         assert_eq!(viewer.get_tools_open(), panel != 2);
                         check_toolbar(&viewer);
                         assert_eq!(viewer.get_interactive(), control);
@@ -410,7 +436,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "unexpected session end: {message}"
                             );
                         }
-                        if reject {
+                        if reject || cancel_picker {
                             assert_eq!(count, 0);
                             assert!(RECEIVED.lock().unwrap().is_empty());
                         }

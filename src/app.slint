@@ -390,12 +390,15 @@ export component App inherits Window {
         if stage == 2 : Body { text: host ? (ru ? "Собеседник увидит экран и курсор. Отклоните запрос, если код отличается или вы не знаете собеседника." : "Your peer will see your screen and cursor. Reject unfamiliar peers and mismatched codes.") : (ru ? "Подтвердите только при полном совпадении кодов." : "Confirm only if both codes match."); }
         if stage == 2 && host && root.portal-mode : Body {
             color: #c5b6eb;
-            text: ru ? "После подтверждения выберите монитор в системном окне. Доступен только просмотр." : "After approval, select a monitor in the system dialog. View only.";
+            text: root.grant ?
+                (ru ? "Для управления нужна Remora 0.8 или новее у обоих. В системном окне разрешите доступ к экрану, мыши и клавиатуре." :
+                    "Both devices need Remora 0.8 or later for control. Allow the screen, pointer and keyboard in the system dialog.") :
+                (ru ? "После подтверждения выберите монитор в системном окне." : "After approval, select a monitor in the system dialog.");
         }
         if stage == 5 && host : Body {
             text: ru ? "В системном окне выберите монитор для показа. Отмена завершит сеанс." : "Select a monitor in the system dialog. Cancelling ends the session.";
         }
-        if stage == 2 && host && !root.portal-mode : Choice {
+        if stage == 2 && host : Choice {
             text: ru ? "Разрешить мышь и клавиатуру на этот сеанс" : "Allow mouse and keyboard for this session";
             checked <=> root.grant;
         }
@@ -438,7 +441,9 @@ export component App inherits Window {
         }
         if stage == 4 && host : Body {
             color: interactive ? #ffb47a : #b6b6c4;
-            text: interactive ? (ru ? "Собеседник управляет компьютером" : "Peer has control") : (ru ? "Только просмотр" : "View only");
+            text: interactive ? (ru ? "Собеседник управляет компьютером" : "Peer has control") :
+                root.grant ? (ru ? "Управление недоступно. Разрешён только просмотр." : "Control unavailable. View only.") :
+                (ru ? "Только просмотр" : "View only");
         }
         if stage == 4 && audio-failed : Body { color: #ffb47a; text: ru ? "Системный звук недоступен. Видео продолжается." : "System audio unavailable. Video continues."; }
         if !(stage == 1 && host) : Rectangle { vertical-stretch: 1; }

@@ -1,12 +1,12 @@
 //! One authenticated, full-duplex session. No device is opened until both
 //! parties have approved. Media and input have independent producers; the
 //! network writer is the sole owner of its direction's ordered Noise stream.
+mod access;
 mod flow;
 use crate::{
     App, audio,
     connection::Stream,
     events,
-    input::Controller,
     picture::{Prepared, Quality, Resolution, Source},
     session::{Grants, State},
     video::{Codec, Decoder, Encoder},
@@ -33,8 +33,6 @@ const CONTROL_OFF: u8 = 8;
 const DECODE_QUEUE: usize = 4;
 const SHORT: Duration = Duration::from_millis(20);
 const TIMEOUT: Duration = Duration::from_secs(10);
-const PICKER_TIMEOUT: Duration = Duration::from_secs(75);
-const PICK: &[u8] = b"PICK";
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unexpected session packet")
@@ -80,39 +78,17 @@ pub fn run(
     host: bool,
     mut grant: Grants,
 ) -> io::Result<()> {
-    let mut device = None;
-    let mut prepared = Prepared::Direct;
     c.check()?;
-    if host {
-        if c.options.portal {
-            grant.control = false;
-            wire.send(PICK)?;
-            choosing_screen(ui)?;
-            socket.set_nonblocking(true)?;
-            prepared = Prepared::select(|| picker_check(&socket, c))?;
-            socket.set_nonblocking(false)?;
-        }
-        if grant.control && !cfg!(feature = "smoke") {
-            device = Controller::new()
-                .map_err(|e| eprintln!("Input unavailable: {e}"))
-                .ok();
-            grant.control = device.is_some();
-        }
+    let access = if host {
+        let access = access::acquire(&socket, &mut wire, c, grant.control, || choosing_screen(ui))?;
+        grant.control = access.device.is_some();
         c.check()?;
         wire.send(&[b'O', b'K', u8::from(grant.control), u8::from(grant.audio)])?;
+        Some(access)
     } else {
-        let response = wire.recv_limited(4)?;
-        if response == PICK {
-            choosing_screen(ui)?;
-            socket.set_read_timeout(Some(PICKER_TIMEOUT))?;
-            grant = approved(&wire.recv_limited(4)?)?;
-            if grant.control {
-                return Err(invalid());
-            }
-        } else {
-            grant = approved(&response)?;
-        }
-    }
+        grant = access::receive(&socket, &mut wire, || choosing_screen(ui))?;
+        None
+    };
     c.check()?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     let (writer, reader) = wire.split()?;
@@ -122,8 +98,8 @@ pub fn run(
         app.set_stage(4);
     })
     .map_err(io::Error::other)?;
-    if host {
-        share(ui, c, writer, reader, grant, device, prepared)
+    if let Some(access) = access {
+        share(ui, c, writer, reader, grant, access)
     } else {
         watch(ui, c, writer, reader, grant)
     }
@@ -189,7 +165,8 @@ pub(crate) fn monitor_permission(c: &State, check: impl Fn() -> io::Result<()>) 
         loop {
             c.check()?;
             check()?;
-            let _ = c.wake.recv_timeout(SHORT);
+            // Only the input worker may consume the control-revoked wakeup.
+            thread::sleep(SHORT);
         }
     });
 }
@@ -200,9 +177,9 @@ fn share(
     mut writer: Writer,
     mut reader: Reader,
     grant: Grants,
-    mut device: Option<Controller>,
-    prepared: Prepared,
+    access: access::Access,
 ) -> io::Result<()> {
+    let access::Access { prepared, device } = access;
     let (_, _, fps, bitrate) = c.options.profile.target();
     let flight = Flight::new(writer.setup_round_trip(), fps, bitrate);
     let (tx, rx) = bounded::<Vec<u8>>(2);
@@ -259,37 +236,14 @@ fn share(
                 }
             })
         });
-        // Portal sessions are view only. Keep the session thread watching
-        // the grant even when none of the media workers can make progress.
+        // Permission must outlive control revocation. Keep checking while
+        // the input loop is blocked or the encoder is waiting for an ACK.
         #[cfg(all(target_os = "linux", not(feature = "smoke")))]
         if let Some(check) = monitor {
-            monitor_permission(c, check);
-            return;
+            s.spawn(move || monitor_permission(c, check));
         }
-        if grant.control {
-            // The input device stays on its creator thread. Dropping it
-            // releases keys even if the remote end stops responding.
-            'active: while !c.control_stop.load(Ordering::Acquire) {
-                select_biased! {
-                    recv(c.wake) -> _ => break,
-                    recv(batches) -> batch => {
-                        let Ok(batch) = batch else { break };
-                        for event in batch {
-                            if c.control_stop.load(Ordering::Acquire) { break 'active; }
-                            if let Some(input) = device.as_mut()
-                                && let Err(e) = input.apply(&event)
-                            {
-                                eprintln!("Control stopped: {e}");
-                                c.revoke_control();
-                                break 'active;
-                            }
-                            #[cfg(feature = "smoke")]
-                            crate::smoke::observe(event);
-                        }
-                    }
-                }
-            }
-            drop(device.take());
+        if let Some(device) = device {
+            run_input(c, &batches, device);
             if c.check().is_ok() {
                 let _ = ui.upgrade_in_event_loop(|app| {
                     app.set_interactive(false);
@@ -300,6 +254,27 @@ fn share(
         }
     });
     Ok(())
+}
+
+// Keep the device on its creator thread. Returning releases held inputs
+// before publishing CONTROL_OFF, even when the network writer is stalled.
+fn run_input(c: &State, batches: &Receiver<Vec<events::Event>>, mut device: access::Device) {
+    while !c.control_stop.load(Ordering::Acquire) {
+        select_biased! {
+            recv(c.wake) -> _ => return,
+            recv(batches) -> batch => {
+                let Ok(batch) = batch else { return };
+                for event in batch {
+                    if c.control_stop.load(Ordering::Acquire) { return; }
+                    if let Err(e) = device.apply(event) {
+                        eprintln!("Control stopped: {e}");
+                        c.revoke_control();
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Stats {

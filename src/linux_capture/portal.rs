@@ -1,5 +1,9 @@
-//! One screen chosen locally for this connection. The portal owns the picker
-//! and the permission. Retain its session for exactly the lifetime of the feed.
+//! One screen chosen locally for this connection. A combined RemoteDesktop
+//! session is only requested when the owner explicitly opts in to control.
+//! The picker, stream and optional input share one nonpersistent permission.
+mod input;
+pub(crate) use input::PortalInput;
+
 use super::{invalid, unsupported};
 use async_io::{Timer, block_on};
 use futures_lite::{Stream, StreamExt, future};
@@ -22,10 +26,14 @@ use zbus::{
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
 const SCREENCAST: &str = "org.freedesktop.portal.ScreenCast";
+const DESKTOP: &str = "org.freedesktop.portal.RemoteDesktop";
 const REQUEST: &str = "org.freedesktop.portal.Request";
 const SESSION: &str = "org.freedesktop.portal.Session";
 const MONITOR: u32 = 1;
 const EMBEDDED: u32 = 2;
+const KEYBOARD: u32 = 1;
+const POINTER: u32 = 2;
+const DEVICES: u32 = KEYBOARD | POINTER;
 type Options = HashMap<&'static str, Value<'static>>;
 type Results = HashMap<String, OwnedValue>;
 
@@ -37,36 +45,56 @@ pub(crate) struct Session {
     pub(crate) fd: Option<OwnedFd>,
     pub(crate) node: u32,
     pub(crate) serial: Option<u64>,
+    input: Option<PortalInput>,
     watch: Arc<Mutex<Watch>>,
     lease: Lease,
 }
 
 impl Session {
-    pub(crate) fn open(check: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
+    pub(crate) fn open(control: bool, check: impl FnMut() -> io::Result<()>) -> io::Result<Self> {
         #[cfg(test)]
         {
-            let _ = check;
+            let _ = (control, check);
             Err(unsupported("real desktop portal disabled in tests"))
         }
         #[cfg(not(test))]
-        Self::open_with(Connection::session(), check, Duration::from_secs(60))
+        Self::open_with(
+            Connection::session(),
+            control,
+            check,
+            Duration::from_secs(60),
+        )
     }
 
     fn open_with(
         connect: impl Future<Output = zbus::Result<Connection>>,
+        control: bool,
         mut check: impl FnMut() -> io::Result<()>,
         timeout: Duration,
     ) -> io::Result<Self> {
         let deadline = Instant::now() + timeout;
-        let (cast, mut watch, options) = wait(deadline, &mut check, async {
+        let (cast, mut watch, mut options) = wait(deadline, &mut check, async {
             let bus = connect.await.map_err(io::Error::other)?;
             prepare(&bus).await
         })?;
+        let desktop = if control {
+            wait(
+                deadline,
+                &mut || {
+                    check()?;
+                    watch.check(None)
+                },
+                remote_desktop(&cast),
+            )?
+        } else {
+            None
+        };
         let token = token()?;
         let mut lease = Lease {
             session: handle(cast.connection(), "session", &token)?,
             request: None,
             cast,
+            desktop,
         };
         wait(
             deadline,
@@ -83,6 +111,17 @@ impl Session {
             check()?;
             watch.check(Some(&session))
         };
+        if lease.desktop.is_some() {
+            // ScreenCast forbids persistence options in combined sessions.
+            // SelectDevices defaults to no persistence, including on v1.
+            options.remove("persist_mode");
+            let devices = Options::from([("types", DEVICES.into())]);
+            wait(
+                deadline,
+                &mut active,
+                lease.request("SelectDevices", devices),
+            )?;
+        }
         wait(
             deadline,
             &mut active,
@@ -93,15 +132,31 @@ impl Session {
             &mut active,
             lease.request("Start", Options::new()),
         )?;
-        let (node, serial) = monitor(streams)?;
+        let granted = streams.get("devices").and_then(|v| u32::try_from(v).ok()) == Some(DEVICES);
+        let Monitor { node, serial, size } = monitor(streams)?;
         let fd = wait(deadline, &mut active, lease.remote())?;
+        let watch = Arc::new(Mutex::new(watch));
+        // A successful Start may grant a screen but no devices or only a
+        // subset. Never turn partial permissions into a different input path.
+        let input = match (lease.desktop.take(), granted, size) {
+            (Some(proxy), true, Some(size)) => {
+                Some(PortalInput::new(proxy, session, watch.clone(), node, size))
+            }
+            _ => None,
+        };
         Ok(Self {
             fd: Some(fd),
             node,
             serial,
-            watch: Arc::new(Mutex::new(watch)),
+            input,
+            watch,
             lease,
         })
+    }
+
+    pub(crate) fn take_input(&mut self) -> Option<PortalInput> {
+        self.check().ok()?;
+        self.input.take()
     }
 
     pub(crate) fn check(&self) -> io::Result<()> {
@@ -124,6 +179,16 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A capture worker can end before the input worker. Invalidate its
+        // capability before closing the session or releasing the descriptor.
+        if let Ok(mut watch) = self.watch.lock() {
+            watch.ended = true;
+        }
+    }
+}
+
 fn wait<T>(
     deadline: Instant,
     check: &mut impl FnMut() -> io::Result<()>,
@@ -134,7 +199,7 @@ fn wait<T>(
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "screen selection timed out",
+                "desktop portal timed out",
             ));
         }
         Ok(())
@@ -259,6 +324,16 @@ async fn prepare(bus: &Connection) -> io::Result<(Proxy<'static>, Watch, Options
     ))
 }
 
+async fn remote_desktop(cast: &Proxy<'static>) -> io::Result<Option<Proxy<'static>>> {
+    let proxy = Proxy::new(cast.connection(), cast.destination().clone(), ROOT, DESKTOP)
+        .await
+        .map_err(io::Error::other)?;
+    // Missing RemoteDesktop support before any dialog can still leave the
+    // ordinary ScreenCast picker available. Never retry a declined request.
+    let available = proxy.get_property::<u32>("AvailableDeviceTypes").await;
+    Ok(matches!(available, Ok(mask) if mask & DEVICES == DEVICES).then_some(proxy))
+}
+
 fn token() -> io::Result<String> {
     Ok(format!(
         "remora_{:016x}",
@@ -278,6 +353,7 @@ fn handle(bus: &Connection, kind: &str, token: &str) -> io::Result<OwnedObjectPa
 // picker even if the corresponding method reply hasn't arrived yet.
 struct Lease {
     cast: Proxy<'static>,
+    desktop: Option<Proxy<'static>>,
     session: OwnedObjectPath,
     request: Option<OwnedObjectPath>,
 }
@@ -290,10 +366,13 @@ impl Lease {
         let path = results
             .remove("session_handle")
             .ok_or_else(|| invalid("missing portal session"))?;
-        self.session = match &*path {
+        let returned = match &*path {
             Value::Str(s) => OwnedObjectPath::try_from(s.as_str()).map_err(io::Error::other)?,
             _ => OwnedObjectPath::try_from(path).map_err(io::Error::other)?,
         };
+        if returned != self.session {
+            return Err(invalid("unexpected portal session handle"));
+        }
         Ok(())
     }
 
@@ -309,14 +388,23 @@ impl Lease {
     async fn request(&mut self, method: &str, mut options: Options) -> io::Result<Results> {
         // Subscribe first: the portal can emit Response before the method reply.
         // Some portal versions return a different path from the predicted one.
-        let cast = &self.cast;
+        let cast = match method {
+            "SelectSources" => &self.cast,
+            "SelectDevices" => self
+                .desktop
+                .as_ref()
+                .ok_or_else(|| invalid("missing desktop session"))?,
+            _ => self.desktop.as_ref().unwrap_or(&self.cast),
+        };
         let mut signals = signals(cast, REQUEST, "Response").await?;
         let token = token()?;
         self.request = Some(handle(cast.connection(), "request", &token)?);
         options.insert("handle_token", token.into());
         let reply = match method {
             "CreateSession" => cast.call_method(method, &(options,)).await,
-            "SelectSources" => cast.call_method(method, &(&self.session, options)).await,
+            "SelectSources" | "SelectDevices" => {
+                cast.call_method(method, &(&self.session, options)).await
+            }
             "Start" => {
                 cast.call_method(method, &(&self.session, "", options))
                     .await
@@ -349,11 +437,38 @@ impl Lease {
     }
 }
 
-fn monitor(mut results: Results) -> io::Result<(u32, Option<u64>)> {
+struct Monitor {
+    node: u32,
+    serial: Option<u64>,
+    size: Option<(u32, u32)>,
+}
+
+// ScreenCast documents "size" in the compositor's coordinate space.
+// RemoteDesktop calls it "logical_size". If both appear they must agree.
+// Never infer either dimension from the video frame or the PipeWire buffer.
+fn logical_size(info: &Results) -> Option<(u32, u32)> {
+    let size = info.get("logical_size").or_else(|| info.get("size"))?;
+    if info.get("size").is_some_and(|other| other != size) {
+        return None;
+    }
+    let Value::Structure(pair) = &**size else {
+        return None;
+    };
+    match pair.fields() {
+        [Value::I32(w), Value::I32(h)] if *w > 0 && *h > 0 => Some((*w as u32, *h as u32)),
+        _ => None,
+    }
+}
+
+fn monitor(mut results: Results) -> io::Result<Monitor> {
     let streams = results
         .remove("streams")
         .ok_or_else(|| invalid("missing portal streams"))?;
-    let streams = Vec::<(u32, Results)>::try_from(streams).map_err(io::Error::other)?;
+    type Streams = Vec<(u32, Results)>;
+    if streams.value_signature() != <Streams as zbus::zvariant::Type>::SIGNATURE {
+        return Err(invalid("invalid portal stream signature"));
+    }
+    let streams = Streams::try_from(streams).map_err(io::Error::other)?;
     let [(node, info)] = streams.as_slice() else {
         return Err(invalid("expected one monitor"));
     };
@@ -373,7 +488,11 @@ fn monitor(mut results: Results) -> io::Result<(u32, Option<u64>)> {
     if matches!(serial, Some(0 | u64::MAX)) {
         return Err(invalid("invalid PipeWire serial"));
     }
-    Ok((*node, serial))
+    Ok(Monitor {
+        node: *node,
+        serial,
+        size: logical_size(info),
+    })
 }
 
 impl Drop for Lease {

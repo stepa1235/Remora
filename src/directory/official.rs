@@ -1,5 +1,6 @@
 //! One service, two network paths. Both paths use the same fixed HTTPS
 //! origin and the same certificate checks. A lost claim is never retried.
+mod paths;
 mod probe;
 use super::{Id, Invitation, Issue, Peer};
 use crate::{
@@ -143,7 +144,11 @@ fn config() -> Config {
 }
 
 fn get_json<T: serde::de::DeserializeOwned>(agent: &Agent, endpoint: &str) -> Result<T, Issue> {
-    let mut reply = agent.get(endpoint).call().map_err(|_| Issue::Offline)?;
+    let mut reply = agent.get(endpoint).call().map_err(|err| match err {
+        ureq::Error::StatusCode(429 | 503) => Issue::Busy,
+        ureq::Error::StatusCode(_) => Issue::BadReply,
+        _ => Issue::Offline,
+    })?;
     if reply.status() != 200 {
         return Err(Issue::BadReply);
     }
@@ -162,29 +167,24 @@ struct Route {
     ipv4: Ipv4Addr,
 }
 
-fn healthy(agent: &Agent) -> bool {
+type Service = (Agent, Option<Ipv4Addr>);
+
+fn route(fixed: Option<Ipv4Addr>) -> Result<Service, Issue> {
     #[derive(Deserialize)]
     struct Status {
         ok: bool,
     }
-    matches!(
-        get_json::<Status>(agent, &url("healthz")),
-        Ok(Status { ok: true })
-    )
-}
-
-fn route(fixed: Option<Ipv4Addr>) -> Option<(Agent, Option<Ipv4Addr>)> {
     let selected = Arc::new(Mutex::new(None));
     let resolver = Origin {
         fixed,
         selected: selected.clone(),
     };
     let agent = Agent::with_parts(config(), DefaultConnector::default(), resolver);
-    if !healthy(&agent) {
-        return None;
+    if !get_json::<Status>(&agent, &url("healthz"))?.ok {
+        return Err(Issue::BadReply);
     }
     let ip = *selected.lock().unwrap();
-    Some((agent, ip))
+    Ok((agent, ip))
 }
 
 fn check(stop: &AtomicBool) -> Result<(), Issue> {
@@ -195,32 +195,18 @@ fn check(stop: &AtomicBool) -> Result<(), Issue> {
     }
 }
 
-fn service(stop: &AtomicBool) -> Result<(Agent, Option<Ipv4Addr>), Issue> {
-    check(stop)?;
-    let cached = *LAST_ALTERNATE.lock().unwrap();
-    if let Some((at, ip)) = cached
-        && at.elapsed() < ROUTE_TTL
-    {
-        if let Some(service) = route(Some(ip)) {
-            return Ok(service);
-        }
-        *LAST_ALTERNATE.lock().unwrap() = None;
-        check(stop)?;
-    }
-    if let Some(service) = route(None) {
-        return Ok(service);
-    }
-    check(stop)?;
+fn alternate() -> Result<Ipv4Addr, Issue> {
     // The fallback file contains one public address only. It never receives
     // an ID, an invitation or a peer's address. TLS SNI remains unchanged.
     let other: Route = get_json(&Agent::new_with_config(config()), ROUTE)?;
     if !public(other.ipv4) {
         return Err(Issue::BadReply);
     }
-    check(stop)?;
-    let connected = route(Some(other.ipv4)).ok_or(Issue::Offline)?;
-    *LAST_ALTERNATE.lock().unwrap() = Some((Instant::now(), other.ipv4));
-    Ok(connected)
+    Ok(other.ipv4)
+}
+
+fn service(stop: &AtomicBool) -> Result<Service, Issue> {
+    paths::choose(stop, &LAST_ALTERNATE, route, alternate)
 }
 
 fn post(agent: &Agent, operation: &str, body: &[u8]) -> Result<Zeroizing<Vec<u8>>, Issue> {

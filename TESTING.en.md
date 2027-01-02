@@ -31,6 +31,14 @@ An empty list of stable releases is valid. In a normal build, turn off **Check f
 
 Client tests cover address parsing, invalid and expired links, and cancellation during a network request. They check that a key mismatch cannot cause a retry without the invitation key.
 
+To test HTTPS route selection without contacting the ID service, run the simulated checks below.
+
+```sh
+cargo test --release --locked directory::official::paths::tests::
+```
+
+By default, the client tries the primary address first. If that check stalls for 400 ms or fails sooner, the client also checks the alternate route. A working alternate address can take priority for up to five minutes. Reusing the cache leaves its original expiry unchanged. The tests cover a stalled primary, expired cache, cancellation and failed checks. Only public availability and address requests can run in parallel. The client sends the ID request over the first working route and never repeats a lost claim on the other route.
+
 The server tests require Go 1.24 or newer. They use a local handler and test addresses, with no calls to the live ID service.
 
 ```sh
@@ -87,6 +95,28 @@ cargo run --release --locked --features smoke -- --smoke --id --quic --udp-block
 The tests compare codes and verify that no media or input arrives before the second approval. They also check the F8 shortcut, revoking permissions while video continues and clearing the last frame when sharing stops. To save images of the test windows, set `REMORA_SNAPSHOTS` to an output directory.
 
 With control enabled, the test sends events through the Slint window. It checks pointer motion with no button held, releasing a key when focus is lost and suppressing further input after focus returns until the viewer clicks again.
+
+### Simulated system picker
+
+These runs simulate the host’s permission dialog in memory. They use the normal session messages between two smoke clients. They never open the desktop’s real picker or send input to the operating system.
+
+```sh
+cargo run --release --locked --features smoke -- --smoke --portal
+cargo run --release --locked --features smoke -- --smoke --portal --control --audio
+cargo run --release --locked --features smoke -- --smoke --portal --control --portal-view-only --audio
+cargo run --release --locked --features smoke -- --smoke --portal --control --portal-cancel --audio
+```
+
+Each run should print `PASS waiting for system permission` after both approvals. At that point the viewer has received no video or audio, control is off on both computers and the input queue is empty.
+
+| Scenario | Expected result |
+| --- | --- |
+| `--portal` | Ordinary view-only stream. No input events. |
+| `--portal --control --audio` | Synthetic video, input and Opus audio start after the simulated grant. Revoking control leaves video running. |
+| `--portal --control --portal-view-only --audio` | An incomplete grant leaves control off. The viewer receives video and audio. The report shows `events=0`. |
+| `--portal --control --portal-cancel --audio` | The viewer stops while the host is choosing a screen. Both clients exit the session without sending media or input. |
+
+Expect `PASS approval, stop, clear` at the end of each run. The test checks that the last image, peer details, comparison code and both optional permissions are cleared.
 
 ### Two separate processes
 
@@ -149,9 +179,23 @@ binary=$(cargo test --release --locked --no-run --message-format=json | \
 tests/wayland-headless.sh "$binary" linux_capture::wayland::headless_screencopy --ignored --exact
 ```
 
-### ScreenCast portal and PipeWire video
+### ScreenCast and RemoteDesktop on a private D-Bus
 
-The regular portal tests create a private D-Bus. This additional test runs PipeWire with a synthetic 320 × 180 source inside Bubblewrap. It requires a C compiler, pkg-config, PipeWire and SPA development headers, dbus-daemon, pw-dump, pw-link and Python 3. The script assumes Arch Linux library paths. Run it in the same shell as the Wayland test.
+On Linux, install `dbus-daemon` and run the portal tests without the `smoke` feature. The [test fixture](https://github.com/stepa1235/Remora/blob/main/tests/portal/fixture.rs) starts a private bus and provides a simulated portal. The real desktop portal is disabled in this test build.
+
+```sh
+cargo test --release --locked linux_capture::portal:: -- --test-threads=1
+```
+
+The regular tests should pass without a system dialog or physical input. The separate PipeWire integration test stays marked `ignored` here. Check the following behavior when changing the portal code.
+
+- A combined session requests exactly the keyboard and pointer for one selected monitor. It passes no restore token. Absolute pointer events use the monitor’s logical dimensions even when captured pixels use a different resolution.
+- Partial grants, missing device support and invalid or conflicting logical dimensions leave a valid screen stream view-only. A rejected request closes the session without opening another picker.
+- When the host revokes control in Remora, held keys and buttons are released and video continues. Revoking the system permission or replacing the portal stops input, audio and the connection even if no new frame arrives. A stalled input call ends the grant without retrying.
+
+### PipeWire video on a virtual monitor
+
+This additional test runs PipeWire with a synthetic 320 × 180 source inside Bubblewrap. It requires a C compiler, pkg-config, PipeWire and SPA development headers, dbus-daemon, pw-dump, pw-link and Python 3. The script assumes Arch Linux library paths. Use the `binary` variable from the Wayland capture test in the same shell.
 
 ```sh
 for format in '' --rgbx --bgra --rgba --still; do
@@ -161,6 +205,8 @@ for format in '' --rgbx --bgra --rgba --still; do
         --exact --ignored --test-threads=1
 done
 ```
+
+The portal test checks the image dimensions and corner colors with and without control. With control enabled, the 320 × 180 image represents a 1920 × 1080 logical monitor. Moving to the lower-right corner should send coordinates `(1919, 1079)` for that monitor. When control ends, the held mouse button should be released and the next frame should still be available. After the portal revokes screen access, reading another frame must fail. These automated tests use a virtual display and simulated portal. Check real GNOME and KDE desktops separately.
 
 ### Full X11 session
 
@@ -179,6 +225,16 @@ Install Python 3, Rust, PipeWire with its Pulse module, WirePlumber and the `pac
 ```sh
 python3 tests/pipewire-loopback.py
 ```
+
+## Manual checks on GNOME and KDE
+
+Use a test desktop with permission from both people. Run these checks on GNOME and KDE separately and record the desktop and portal versions.
+
+1. Use Remora 0.8 or later on both computers. Leave control off, approve on both computers and select one monitor. Confirm that the viewer can watch without sending input.
+2. Start a fresh session with control enabled. To check audio too, share a test tone from an isolated output. Check that the picker waits for both approvals. Allow the monitor, keyboard and pointer in the system dialog. On the viewer, click the image and test pointer positions near the corners, scrolling, typing and focus loss. Repeat with display scaling if available.
+3. Use **Revoke control** in Remora. Video should continue and further input should have no effect. Revoke the system sharing permission and check that both clients end the session, including audio.
+4. Reconnect and verify that neither optional permission carries over. Cancel the picker and check that it closes without a second prompt. If the desktop lets you grant only one input device while still sharing the screen, check for **Control unavailable. View only.**
+5. With a 0.6 or 0.7 viewer, leave control off and verify view-only sharing. A separate attempt with portal control requested should stop before the picker opens. Both computers need version 0.8 or later for portal control.
 
 ## Checklist for two computers
 
