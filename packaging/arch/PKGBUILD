@@ -1,5 +1,5 @@
 pkgname=remora
-pkgver=0.7.0
+pkgver=0.8.0
 pkgrel=1
 pkgdesc='Remote desktop with per-session approval, system audio and optional control'
 arch=('x86_64')
@@ -14,9 +14,9 @@ optdepends=('libpulse: share and play system sound using parec and pacat'
             'xdg-desktop-portal: system display picker on Wayland'
             'nvidia-utils: hardware H.264 encoding with NVENC')
 options=('!strip' '!debug' '!lto')
-_commit=1db4082135d9eeabf85fe853d5311641b2e7579b
+_commit=08f3aa4a7f1a0936e69bcc96c3efdae2e8d0fa78
 source=("remora-$_commit.tar.gz::https://codeload.github.com/stepa1235/Remora/tar.gz/$_commit")
-sha256sums=('1b9f8883eeeb4c7bd96824098a2d30ea59217a464d0987f3fba73ac543743f02')
+sha256sums=('40efa0bef78183749f916bb012d9ef3a7dd60a76336877b8f09714e8cea5e7c7')
 
 prepare() {
     cd "Remora-$_commit"
